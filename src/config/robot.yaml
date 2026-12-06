@@ -1,0 +1,5 @@
+robot_id: 1 #车型配置，1/2号
+field: cd1 #使用的场地
+network_interface: auto #有线网卡探测策略，支持显式指定网卡名
+vision_device: auto #推理设备自动选 CUDA/CPU
+chassis_cmd_timeout: 0.3 #无量纲后缀，单位在注释中约定为秒

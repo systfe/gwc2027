@@ -1,0 +1,3 @@
+# 外部源码依赖清单（拉取至 src/third_party/，不纳入本库 Git 提交）
+# 步 4 将在此锁定 rslidar_sdk，步 5 锁定主 LIO 版本
+repositories: {}

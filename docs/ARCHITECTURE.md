@@ -1,0 +1,68 @@
+# 购物车架构总图（gwc2027）
+
+> 目标结构契约。每完成 `docs/重构指南.md` 中的一步，须按实测结果同步更新本文件（节点名、话题名、TF 以实测为准）。
+
+## 模块拓扑与数据流
+
+```mermaid
+flowchart LR
+  subgraph TOP["直接启动区（src/robot_control/，普通 Python 文件夹，当前保持空壳）"]
+    rc["src/robot_control/<br/>比赛总控与双车协同（结构待指明）"]
+  end
+  subgraph CFG["静态配置区（src/config/，普通文件夹）"]
+    cfg_yaml["src/config/robot.yaml + fields/"]
+    cfg_desc["src/config/description/<br/>URDF / 静态 TF / RViz"]
+    cfg_if["src/config/interfaces/<br/>msg / srv (ament_cmake)"]
+  end
+  subgraph ROS["ROS2 一键启动栈（src/）"]
+    bringup["bringup<br/>唯一 robot.launch.py + 录包"]
+    nav["navigation<br/>Nav2 规划与控制"]
+    loc["localization<br/>主 LIO 定位配置与 launch"]
+    vis["vision<br/>相机与视觉识别"]
+    drv["driver_control<br/>IMU / 底盘下发 / 通用舵机 / 键盘遥控"]
+    lidar["third_party: rslidar_sdk<br/>RSBP 32 线雷达"]
+  end
+
+  bringup --> cfg_yaml
+  bringup --> cfg_desc
+  bringup --> nav
+  bringup --> loc
+  bringup --> vis
+  bringup --> drv
+  bringup --> lidar
+  rc --> cfg_yaml
+  rc -->|Nav2 Action| nav
+  rc -->|识别结果| vis
+  rc -->|通用舵机指令| drv
+  nav -->|/cmd_vel| drv
+  nav --> loc
+  loc --> drv
+  loc --> lidar
+  loc --> cfg_desc
+  drv --> cfg_if
+  vis --> cfg_if
+  rc --> cfg_if
+  sim["可选外部插件: simulation（即插即拔，删掉零影响）"] -.标准话题: 点云 /imu /cmd_vel.-> loc
+```
+
+## TF 树（REP-105）
+
+```text
+map ──(localization)──> odom ──(localization)──> base_link
+                                                ├─(src/config/description, 静态)─> lidar_link
+                                                └─(src/config/description, 静态)─> imu_link
+```
+
+## 职责边界
+
+| 目录 / 包 | 性质 | 负责发布 / 提供 | 订阅 / 依赖 | 明确禁止 |
+|---|---|---|---|---|
+| `src/config/` | 普通文件夹 | 唯一 `robot.yaml`（入 Git）、`fields/`、`description/`（URDF、静态 TF 外参、标准 `cart.rviz`） | — | 放业务逻辑；在别处重复定义外参 |
+| `src/config/interfaces/` | `ament_cmake` 子包 | 极简跨包自定义 `.msg` / `.srv` | — | 写死舵机业务动作或双车业务字段 |
+| `src/robot_control/` | 普通 Python 文件夹（当前空壳） | 开发者自由编写的 1/2 号车总控逻辑与双车协同，直接 Python 运行 | `config/robot.yaml`、Nav2 Action、`vision`、`driver_control` 通用舵机通道 | 做成 `ament_python` 或 `launch.py`；硬编码绝对路径 |
+| `src/driver_control/` | `ament_python` | `/imu`、底盘 UDP 下发（超时急停）、通用舵机透传通道、手动键盘遥控程序 | `/cmd_vel`、通用舵机指令 | 做定位/规划；写死舵机编号映射或固定动作 |
+| `src/localization/` | `ament_cmake` | `map→odom`、`odom→base_link` TF 与 `/odom`（仅含配置与 launch） | 雷达点云、`/imu`、静态 TF | 塞入多套算法源码；发布 `/cmd_vel` |
+| `src/navigation/` | `ament_cmake` | `/cmd_vel`（自主导航唯一发布者，与手动键盘遥控互斥） | TF、先验地图、Nav2 Action 目标 | 直接操作底层硬件 |
+| `src/vision/` | `ament_python` | 统一识别结果话题（`interfaces`） | 相机图像、`config/robot.yaml` | 直接控制底盘或舵机 |
+| `src/bringup/` | `ament_python` | 唯一顶层启动入口 `robot.launch.py`、运行录包集成 | 读取 `src/config/robot.yaml` 组装下层模块 | 包含比赛业务逻辑；侵入仿真分支代码 |
+| `src/third_party/` | 外部源码隔离区 | 由 `deps.repos` 锁版本的 `rslidar_sdk` 与选定主 LIO | — | 直接改上游源码打补丁；纳入本库提交 |

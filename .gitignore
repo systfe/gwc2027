@@ -1,0 +1,18 @@
+# ROS2 构建产物
+build/
+install/
+log/
+
+
+# 运行录包归档
+recordings/
+
+# vcs import 拉取的第三方源码
+src/third_party/
+
+# Python / 编辑器临时文件
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.vscode/
