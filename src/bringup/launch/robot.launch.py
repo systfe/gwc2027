@@ -15,7 +15,7 @@ from launch.actions import (
 )
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import Command, LaunchConfiguration
+from launch.substitutions import Command, LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 import yaml
@@ -172,6 +172,11 @@ def generate_launch_description() -> LaunchDescription:
         default_value="true",
         description="是否启动定位模块（localization / FAST-LIMO）",
     )
+    declare_navigation = DeclareLaunchArgument(
+        "navigation",
+        default_value="true",
+        description="是否在 nav 模式下启动 Nav2 规划与控制栈（mapping 模式自动跳过）",
+    )
     declare_mode = DeclareLaunchArgument(
         "mode",
         default_value=default_mode,
@@ -246,6 +251,31 @@ def generate_launch_description() -> LaunchDescription:
         }.items(),
     )
 
+    # 仅在 navigation:=true 且 mode:=nav 时启动 Nav2，避免建图阶段与手动遥控抢占 /cmd_vel
+    navigation_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            str(
+                Path(get_package_share_directory("navigation"))
+                / "launch"
+                / "navigation.launch.py"
+            )
+        ),
+        condition=IfCondition(
+            PythonExpression(
+                [
+                    "'",
+                    LaunchConfiguration("navigation"),
+                    "'.lower() == 'true' and '",
+                    LaunchConfiguration("mode"),
+                    "' == 'nav'",
+                ]
+            )
+        ),
+        launch_arguments={
+            "config_path": str(robot_yaml_path),
+        }.items(),
+    )
+
     rviz_node = Node(
         condition=IfCondition(LaunchConfiguration("rviz")),
         package="rviz2",
@@ -263,6 +293,7 @@ def generate_launch_description() -> LaunchDescription:
             declare_chassis,
             declare_lidar,
             declare_localization,
+            declare_navigation,
             declare_mode,
             declare_ptp,
             robot_state_publisher_node,
@@ -271,6 +302,7 @@ def generate_launch_description() -> LaunchDescription:
             chassis_node,
             lidar_node,
             localization_launch,
+            navigation_launch,
             rviz_node,
         ]
     )

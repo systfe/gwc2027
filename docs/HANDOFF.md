@@ -158,3 +158,33 @@
    - 新增与修改文件：`deps.repos`、`src/driver_control/driver_control/imu_node.py`、`src/config/robot.yaml`、`src/config/fields/cd1.yaml`、`src/config/description/robot.rviz`、`src/localization/{CMakeLists.txt,package.xml,config/fast_limo_nav.yaml,config/fast_limo_mapping.yaml,launch/localization.launch.py}`、`src/bringup/{package.xml,launch/robot.launch.py}`、`docs/adr/0005-localization-fast-limo-and-relocalization.md`、`docs/{ARCHITECTURE.md,重构指南.md,HANDOFF.md}`。
    - 验证结论：用户实测 `setup_env.sh` 拉取 `fast_LIMO` `ros2-v2.1.0`、`colcon build` 全绿、`ros2 launch bringup robot.launch.py mode:=nav` 全部 7 个节点（含 `/fast_limo`、`/map_to_odom_broadcaster`）正常上线，`/imu` 与 `/rslidar_points` 均为 `RELIABLE/VOLATILE` 双向匹配，`/odom` 发布在线，`tf2_echo map odom` 稳定输出 `[0.000, 0.000, 0.000]`；进一步离线合成 3.1×2.6 m 四面墙 RSBP v3 + 1g IMU5 回环实测 `fast_limo` 完成 3 秒校准并输出 `/odom`（151 帧）与 `/localization/cloud`（10 帧），完整 TF 链 `map -> odom -> base_link` 畅通且静止总漂移 `0.0000 m`；`mode:=mapping` 启动验证通过且退出零残留。
    - 留待实车补测：接入实车完成静止 10 分钟漂移、绕场闭环误差与故意快转抗发散三项量化实测；用标定后的实车外参回写 `src/config/description/robot.urdf.xacro`；若实车长时漂移超标，再按 `ADR-0005` 升级真实先验地图重定位替换 `map_to_odom_broadcaster`。
+
+---
+
+## 2026-12-06 — 完成步 6：精简 Nav2 规划与控制栈（Theta\* + 全向 DWB + VoxelLayer）闭环验收
+
+1. **【改动原因与背景】**
+   旧项目在规划控制层堆叠了 `pb_omni_pid_pursuit_controller`、`pb_nav2_plugins`（含自定义 `IntensityVoxelLayer` 与硬编码路径行为树）、`rm_navigation` 多套参数及 `pointcloud_to_laserscan` 中间转换，配置中存在绝对路径、多处硬编码底盘尺寸，且多进程向 `/cmd_vel` 发布存在抢占风险。步 6 在零新增 `src/third_party/` 源码包的前提下，纯用系统 `apt` Nav2 Humble 搭建精简、单一真值源、单 `/cmd_vel` 发布者的规划控制栈，并以旧真实超市建图 `cd2.pgm` 导入 `src/config/fields/cd1_map.pgm` 完成端到端闭环验证。
+
+2. **【深层机理】**
+   - **6 节点零源码最小栈**：`src/navigation/launch/navigation.launch.py` 仅拉起 `map_server`、`planner_server`（`nav2_theta_star_planner/ThetaStarPlanner`）、`controller_server`（`dwb_core::DWBLocalPlanner` 全向平移 + `RotateToGoal` 终点对正）、`behavior_server`、`bt_navigator`（默认系统 BT XML，零拷贝、零绝对路径）与 `velocity_smoother`，由 `lifecycle_manager_navigation` 统一托管激活与退场；
+   - **单一真值源自动注入**：启动期展开 `src/config/description/robot.urdf.xacro` 读取 `base_link` 碰撞盒尺寸自动生成矩形 `footprint`（`0.2500 × 0.2400`），并从 `src/config/robot.yaml` 与 `src/config/fields/<field>.yaml` 注入地图路径、`/odom`、`/rslidar_points` 与 `velocity_timeout`，渲染至 `~/.ros/gwc2027_nav2_runtime.yaml`，保持源码树零脏文件；
+   - **唯一 `/cmd_vel` 速度总线**：`controller_server` 与 `behavior_server` 的 `cmd_vel` 统一重映射到 `/cmd_vel_nav`，仅由 `velocity_smoother` 将平滑限幅后的速度发布到 `/cmd_vel`（与手动键盘遥控严格互斥）；
+   - **贴架停滞根因修复（经 `/evaluation` 实测定位）**：首轮闭环在货架 B 前 `(1.62, 1.25)` 距终点约 6.7 cm 处停滞，抓取 `/evaluation` 证实两点叠加：① `StandardTrajectoryGenerator` 全量程粗分步长过大，切为 `LimitedAccelGenerator`（`acceleration_time: 0.05`）获得 `0.015 m/s` 精细低速档；② `dwb_critics::MapGridCritic` 内部将 `GoalDist.scale` 乘以 `0.5 × resolution`（0.025 m 栅格下仅 `0.40/格`），而 `inflation_radius: 0.35` 在外缘截断处制造了从 `0` 突跳至 `137` 的代价断崖，`137 × 0.01 = 1.37` 压倒了前进收益。最终将膨胀半径扩大至 `0.45`（`cost_scaling_factor: 10.0`）平滑外缘衰减，并将 `BaseObstacle.scale` 调为 `0.003`、`GoalDist.scale: 48.0`、`PathDist.scale: 32.0`——致命/内切碰撞（`cost >= 253`）仍由 DWB 硬否决，同时贴近货架前合法目标点稳定收口。
+
+3. **【防范的故障类型】**
+   - 防范 URDF 底盘尺寸变更后 Nav2 `footprint` 忘记同步导致撞架或误判碰撞；
+   - 防范控制器、恢复行为或多节点同时向 `/cmd_vel` 抢发速度指令引发底盘抖动或失控；
+   - 防范膨胀半径截断断崖与 `MapGridCritic` 栅格缩放失配导致小场地靠货架前提前停滞；
+   - 防范 `mode:=mapping` 建图模式下误拉起 Nav2 强占 `/cmd_vel` 或读取未建成地图报错。
+
+4. **【影响范围与验证结论】**
+   - 新增与修改文件：`src/navigation/{CMakeLists.txt,package.xml,config/nav2_params.yaml,launch/navigation.launch.py}`、`src/config/fields/{cd1.yaml,cd1_map.yaml,cd1_map.pgm}`、`src/config/description/robot.rviz`、`src/bringup/{package.xml,launch/robot.launch.py}`、`docs/{ARCHITECTURE.md,重构指南.md,HANDOFF.md}`。
+   - 验证结论（基于真实旧图 `cd1_map.pgm` `1453×846 @ 0.015 m/px` + 真实 `robot_state_publisher` + 真实 `stm32_chassis_node` UDP 回环 + 运动学闭环仿真）：
+     - `rosdep check`、`colcon build --symlink-install`（9 包）与 `driver_control` 单元测试（8/8）全绿；
+     - Check 1：6 个 Nav2 生命周期节点全部激活，`/cmd_vel` 唯一发布者为 `velocity_smoother`（订阅者 `stm32_chassis_node`），运行时配置正确注入 URDF `footprint` 与 `cd1_map.yaml`；
+     - Check 2（起点 `(0.60, 0.25, 0)` → 货架 B `(1.62, 1.25, 0)`）：`SUCCEEDED` 耗时 3.76 s，实测终点误差 `44.2 mm` / `0.013 rad`，触发全向横移 `max|vy|=0.435 m/s`，底盘 UDP 实收 `370/641` 帧 CRC16 校验通过的非零速度指令；
+     - Check 3（货架 B → 起点 `(0.60, 0.25, π)`，途中在直连中点 `(1.12, 0.75)` 注入 3D 动态障碍点云）：`VoxelLayer` 经 `lidar_link -> odom` TF 标记为致命栅格（`cost=99`），成功绕障并 180° 对正到点（耗时 8.26 s，误差 `40.0 mm` / `0.075 rad`，全程距动态障碍物中心最近 `0.298 m > 0.240 m` 内切半径）；
+     - Check 4（驶向拍照点途中取消 `NavigateToPose`）：`/cmd_vel` 与 STM32 UDP(CRC16) 速度在 `115.3 ms` 内同步归零（`<= 450 ms`）；
+     - Check 5：`ros2 launch bringup robot.launch.py mode:=mapping` 启动 0 个 Nav2 节点、`mode:=nav` 全栈拉起且 `/cmd_vel` 仅 `velocity_smoother -> stm32_chassis_node` 一发一收，`SIGINT` 约 4.0 s 有序退场零残留。
+   - 留待实车补测：接入实车 `fast_LIMO` 与真实 RSBP 点云后，在真场地复测货架前停车精度、动态挡人绕障与急停距离，按实车惯量与抓地力微调 `max_vel` / `acc_lim` / `xy_goal_tolerance`，并现场确定控制器最终选型与货架前精对正方案（届时补记 ADR）。
