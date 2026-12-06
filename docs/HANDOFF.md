@@ -188,3 +188,32 @@
      - Check 4（驶向拍照点途中取消 `NavigateToPose`）：`/cmd_vel` 与 STM32 UDP(CRC16) 速度在 `115.3 ms` 内同步归零（`<= 450 ms`）；
      - Check 5：`ros2 launch bringup robot.launch.py mode:=mapping` 启动 0 个 Nav2 节点、`mode:=nav` 全栈拉起且 `/cmd_vel` 仅 `velocity_smoother -> stm32_chassis_node` 一发一收，`SIGINT` 约 4.0 s 有序退场零残留。
    - 留待实车补测：接入实车 `fast_LIMO` 与真实 RSBP 点云后，在真场地复测货架前停车精度、动态挡人绕障与急停距离，按实车惯量与抓地力微调 `max_vel` / `acc_lim` / `xy_goal_tolerance`，并现场确定控制器最终选型与货架前精对正方案（届时补记 ADR）。
+
+---
+
+## 2026-12-06 — 完成步 7：通用视觉识别栈（`interfaces` 消息 + `v4l2_camera` + YOLO `auto` CUDA/CPU）全链路验收
+
+1. **【改动原因与背景】**
+   旧项目视觉部分存在两代割裂方案：2025 `shibiev8` 强耦合 RealSense、PaddleOCR、硬编码 `/home/zzb/...` 路径、26 类商品字典与魔法字符串 `Inference.srv`（`zhilin/atask/btask`）；2026 `Camera.py` 虽改为 USB 相机 + 单 YOLO，但将采图、推理、`cv2.imshow` 弹窗与业务偏移揉在一个类且不发 ROS 话题，导致 `record_run.sh` 无法录包、RViz 无法观察且离线不可复现。同时实测发现旧 `.pt` 权重在 NumPy 2.x 下保存，直接加载于 Ubuntu 22.04 ROS 2 Humble 系统 `numpy 1.21.5` 会报 `No module named 'numpy._core'`，而盲目升级全局 NumPy 会破坏 `cv_bridge` ABI。步 7 需构建解耦、可录包、不破系统环境的极简视觉栈。
+
+2. **【深层机理】**
+   - **业务无关最小消息契约**：在 `src/config/interfaces/msg/` 定义 `Detection.msg`（像素框 `center_x/y/width/height`、`class_id/class_name/confidence`）与 `DetectionArray.msg`（含 `header`、`image_width/height`、`inference_duration` 秒与 `detections[]`），零业务字段，既满足货架前像素精对正，也满足后续多类目标识别；
+   - **采集与推理彻底解耦**：`src/vision/launch/vision.launch.py` 直接复用系统已装 apt 包 `v4l2_camera_node`（支持 `camera_device: auto` / 设备路径 / 名称子串如 `C670i` 解析，并支持 `camera:=false` 离线/仿真喂图）发布 `/camera/image_raw` 与 `/camera/camera_info`；`yolo_detector_node` 订阅图像并按 `robot.yaml` 顶层 `vision_device: auto` 自动选择 `cuda:0` 或降级 `cpu`（显式写 `cuda` 但无独显时直接报错），按 `infer_rate`（10 Hz）限频推理，调试图 `/vision/debug_image` 仅在存在订阅者时绘制发布；
+   - **大帧图像 CycloneDDS QoS 根因修正**：首次验证中 640×480 `bgr8` 图像（约 921 KB）在 `BEST_EFFORT` 下因超过 Linux 默认 212 KB UDP 接收缓冲发生分片丢失（0 帧到达）；调整为浅队列 `RELIABLE + VOLATILE + KEEP_LAST(1)` 后，与 `v4l2_camera_node` 默认 `RELIABLE` 匹配，既零 `sysctl` 调优即可稳定重组大帧，又用 `depth=1` 严控不积压旧帧；
+   - **零破坏兼容旧权重**：`vision_core.numpy_core_pickle_compat()` 仅在 `YOLO()` 加载权重瞬间将 `numpy._core*` 映射至 `numpy.core*`，退出 `with` 立即恢复 `sys.modules`，不升级系统 NumPy、不破坏 `cv_bridge`、不留全局污染；43 MB 测试权重 `src/vision/weights/danping517.pt` 通过 `.gitignore` 规则排除二进制入库（配置文件始终入 Git）。
+
+3. **【防范的故障类型】**
+   - 防范升级系统 `numpy>=2` 破坏 ROS Humble `cv_bridge` C++ ABI；
+   - 防范 CycloneDDS 默认 UDP 缓冲下大帧 `BEST_EFFORT` 图像分片静默丢光；
+   - 防范视觉高帧率或无订阅调试绘图抢占 `fast_LIMO` 与 `Nav2` 的 CPU/GPU 算力；
+   - 防范 43 MB+ 二进制模型权重污染 Git 历史，以及硬编码 `/dev/video0` 或绝对路径导致跨机失效。
+
+4. **【影响范围与验证结论】**
+   - 新增与修改文件：`.gitignore`、`src/config/robot.yaml`、`src/config/description/robot.rviz`、`src/config/interfaces/{CMakeLists.txt,package.xml,msg/Detection.msg,msg/DetectionArray.msg}`、`src/vision/{package.xml,setup.py,vision/vision_core.py,vision/detector_node.py,launch/vision.launch.py,test/test_vision_core.py}`、`src/bringup/{package.xml,launch/robot.launch.py}`、`docs/{ARCHITECTURE.md,重构指南.md,HANDOFF.md}`。
+   - 验证结论（宿主机 RTX 5060 Laptop GPU、`torch 2.11.0+cu130`、`ultralytics 8.4.45`、系统 `numpy 1.21.5`，加载旧实车权重 `danping517.pt`）：
+     - `rosdep check` 通过、`colcon build --symlink-install` 9 包全绿、`pytest` **14/14** 通过（`vision_core` 6 项 + `driver_control` 8 项）；
+     - Check 2（旧实车货架真图 `上货_20260524_*.jpg` + `vision_device: auto → cuda:0` + 按需调试图）：20 Hz 喂图被精准限频至 `7.9 Hz`（≤ 10 Hz），`16/24` 帧检出真实目标（如 `class=1, conf=0.878, xy=(585.7, 304.6)`），平均推理 **4.43 ms**，按需 `/vision/debug_image` 稳定输出 24 帧 `640×480 bgr8`；
+     - Check 3（强制 `device:=cpu` 降级实测同批真图）：切换 `cpu` 无报错，平均推理 **22.77 ms**，`14/20` 帧检出目标；
+     - Check 4（实体 V4L2 相机 `camera_device: auto` 接入 `/dev/video0`）：`/camera/image_raw` 65 帧、`/vision/detections` 10 帧，平均推理 **4.63 ms**；
+     - Check 5（`bringup robot.launch.py mode:=nav vision:=true` 全栈并发 Nav2 + FAST-LIMO + 驱动 + 视觉）：并发推理 **4.74 ms**、GPU 占用 **6%**、显存 **729 / 8151 MiB**，`v4l2_camera_node` CPU **9.7%** / 内存 **0.3%**，`SIGINT` 约 3.5 s 有序退场零残留。
+   - 留待实车补测：接入实车外接 USB 相机（如 C670i）验证 `camera_device` 绑定与帧率/曝光参数；2027 新训练权重到位后放入 `src/vision/weights/` 并更新 `robot.yaml` 的 `vision.model_path`；如需像素到车体系三维投影，再按实车相机安装标定结果将 `camera_link` 外参写入 `robot.urdf.xacro`。

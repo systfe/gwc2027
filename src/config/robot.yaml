@@ -54,3 +54,20 @@ localization:
   mode: nav                                # 默认定位模式：nav（按场地 start_pose 发 map->odom）或 mapping（建图模式）
   odom_topic: /odom                        # 规范里程计输出话题（重映射自 fast_LIMO /fast_limo/state）
   registered_cloud_topic: /localization/cloud  # 规范配准点云输出话题（重映射自 /fast_limo/pointcloud）
+
+vision:
+  enabled: false                           # 顶层启动默认是否拉起视觉（按需传 vision:=true 或实车置 true）
+  camera_device: auto                      # 相机设备：auto 自动探测首个 V4L2 设备、设备路径或名称子串（如 C670i）
+  camera_frame_id: camera_link             # 图像消息坐标系名（实车标定相机外参后同步写入 URDF）
+  pixel_format: YUYV                       # V4L2 采集像素格式（如 YUYV / MJPG）
+  image_width: 640                         # 采集图像宽度（单位：像素）
+  image_height: 480                        # 采集图像高度（单位：像素）
+  image_topic: /camera/image_raw           # 规范彩色图像话题（供检测节点、录包、RViz 与总控拍照共用）
+  camera_info_topic: /camera/camera_info   # 规范相机内参话题
+  detections_topic: /vision/detections     # 规范通用检测结果话题（interfaces/DetectionArray）
+  debug_image_topic: /vision/debug_image   # 按需调试标注图话题（无订阅者时零绘图开销）
+  model_path: src/vision/weights/danping517.pt  # YOLO 权重路径（相对仓库根或绝对路径，2027 新权重就绪后替换）
+  confidence_threshold: 0.5                # 检测置信度过滤阈值（0.0 ~ 1.0）
+  input_size: 416                          # YOLO 推理输入边长（单位：像素）
+  infer_rate: 10.0                         # 最大推理频率上限（单位：赫兹，防与定位/导航抢占算力）
+  log_interval: 2.0                        # 推理统计与错误节流日志间隔（单位：秒）

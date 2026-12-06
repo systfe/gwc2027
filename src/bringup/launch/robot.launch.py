@@ -135,6 +135,10 @@ def generate_launch_description() -> LaunchDescription:
     ptp_default_enabled = (
         "true" if isinstance(ptp_cfg, dict) and bool(ptp_cfg.get("enabled", False)) else "false"
     )
+    vision_cfg = robot_cfg.get("vision")
+    vision_default_enabled = (
+        "true" if isinstance(vision_cfg, dict) and bool(vision_cfg.get("enabled", False)) else "false"
+    )
     loc_cfg = robot_cfg.get("localization")
     default_mode = (
         str(loc_cfg.get("mode", "nav")).strip() if isinstance(loc_cfg, dict) else "nav"
@@ -176,6 +180,11 @@ def generate_launch_description() -> LaunchDescription:
         "navigation",
         default_value="true",
         description="是否在 nav 模式下启动 Nav2 规划与控制栈（mapping 模式自动跳过）",
+    )
+    declare_vision = DeclareLaunchArgument(
+        "vision",
+        default_value=vision_default_enabled,
+        description="是否启动视觉相机采集与 YOLO 检测节点（默认读取 robot.yaml 中的 vision.enabled）",
     )
     declare_mode = DeclareLaunchArgument(
         "mode",
@@ -276,6 +285,20 @@ def generate_launch_description() -> LaunchDescription:
         }.items(),
     )
 
+    vision_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            str(
+                Path(get_package_share_directory("vision"))
+                / "launch"
+                / "vision.launch.py"
+            )
+        ),
+        condition=IfCondition(LaunchConfiguration("vision")),
+        launch_arguments={
+            "config_path": str(robot_yaml_path),
+        }.items(),
+    )
+
     rviz_node = Node(
         condition=IfCondition(LaunchConfiguration("rviz")),
         package="rviz2",
@@ -294,6 +317,7 @@ def generate_launch_description() -> LaunchDescription:
             declare_lidar,
             declare_localization,
             declare_navigation,
+            declare_vision,
             declare_mode,
             declare_ptp,
             robot_state_publisher_node,
@@ -303,6 +327,7 @@ def generate_launch_description() -> LaunchDescription:
             lidar_node,
             localization_launch,
             navigation_launch,
+            vision_launch,
             rviz_node,
         ]
     )

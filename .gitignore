@@ -10,6 +10,11 @@ recordings/
 # vcs import 拉取的第三方源码
 src/third_party/
 
+# 本地模型权重文件（大体积二进制不入库，配置文件始终由 Git 追踪）
+src/vision/weights/*.pt
+src/vision/weights/*.onnx
+src/vision/weights/*.engine
+
 # Python / 编辑器临时文件
 __pycache__/
 *.pyc
