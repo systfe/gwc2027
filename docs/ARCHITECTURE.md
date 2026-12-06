@@ -47,17 +47,19 @@ flowchart LR
 
 ## TF 树（REP-105）
 
+> 约定：`base_link` 原点位于底盘几何中心在地面上的投影点（`z = 0` 即地面），`+X` 朝车头、`+Y` 朝左、`+Z` 向上；静态外参唯一真值源为 `src/config/description/robot.urdf.xacro`。
+
 ```text
 map ──(localization)──> odom ──(localization)──> base_link
-                                                ├─(src/config/description, 静态)─> lidar_link
-                                                └─(src/config/description, 静态)─> imu_link
+                                                ├─(robot_state_publisher, 静态)─> lidar_link
+                                                └─(robot_state_publisher, 静态)─> imu_link
 ```
 
 ## 职责边界
 
 | 目录 / 包 | 性质 | 负责发布 / 提供 | 订阅 / 依赖 | 明确禁止 |
 |---|---|---|---|---|
-| `src/config/` | 普通文件夹 | 唯一 `robot.yaml`（入 Git）、`fields/`、`description/`（URDF、静态 TF 外参、标准 `cart.rviz`） | — | 放业务逻辑；在别处重复定义外参 |
+| `src/config/` | 普通文件夹 | 唯一 `robot.yaml`（入 Git）、`fields/`、`description/`（`robot.urdf.xacro`、静态 TF 外参、标准 `robot.rviz`） | — | 放业务逻辑；在别处重复定义外参 |
 | `src/config/interfaces/` | `ament_cmake` 子包 | 极简跨包自定义 `.msg` / `.srv` | — | 写死舵机业务动作或双车业务字段 |
 | `src/robot_control/` | 普通 Python 文件夹（当前空壳） | 开发者自由编写的 1/2 号车总控逻辑与双车协同，直接 Python 运行 | `config/robot.yaml`、Nav2 Action、`vision`、`driver_control` 通用舵机通道 | 做成 `ament_python` 或 `launch.py`；硬编码绝对路径 |
 | `src/driver_control/` | `ament_python` | `/imu`、底盘 UDP 下发（超时急停）、通用舵机透传通道、手动键盘遥控程序 | `/cmd_vel`、通用舵机指令 | 做定位/规划；写死舵机编号映射或固定动作 |

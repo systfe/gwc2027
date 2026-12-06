@@ -43,3 +43,25 @@
 4. **【影响范围与验证结论】**
    - 新增与调整文件：`deps.repos`、`src/config/robot.yaml`、`src/config/fields/`、`src/config/description/`、`src/robot_control/`、6 个自研空包（`interfaces`、`driver_control`、`localization`、`navigation`、`vision`、`bringup`）、`scripts/setup_env.sh`、`scripts/record_run.sh`。
    - 验证结论：`scripts/setup_env.sh` 连续运行两次幂等通过（探测 32 核 / 15 GiB → 建议 `--parallel-workers 7`、有线 `enp8s0`、无线 `wlp14s0`、RTX 5060）；`colcon build --symlink-install` 6 包全绿（1.00s）；`ros2 pkg list` 精确发现 6 个自研包；`scripts/record_run.sh smoke /smoke_test` 实测生成 `bag/rosbag/rosbag_0.mcap`（`Storage id: mcap`，8.34s 共 85 条消息）、`logs/` 与 `snapshot/`；`git status` 确认 `src/config/robot.yaml` 受跟踪且构建与录包产物被忽略。
+
+---
+
+## 2026-12-06 — 完成步 1：车身模型、静态 TF 外参唯一真值源与顶层启动入口
+
+1. **【改动原因与背景】**
+   旧项目借用 RoboMaster 哨兵模型（`sentry_robot_16.xacro`），将速腾 RSBP 错标为 `livox_frame` 与 `VLP16_scan.stl`、在 11 个 launch 中散落 `static_transform_publisher`、启动两套重复 `robot_state_publisher`，且将 `base_link` 与 IMU 原点混为一谈导致外参失真。步 1 需要建立干净、单一真值源的车身模型与静态 TF 树。
+
+2. **【深层机理】**
+   - 确立 REP-103 / REP-105 基准：`base_link` 原点置于底盘几何中心地面投影（`z = 0` 即地面），`+X` 朝车头、`+Y` 朝左、`+Z` 向上；所有外观几何挂载在 `base_link` 下避免污染 TF 树，全库仅在 `src/config/description/robot.urdf.xacro` 声明 `base_link → lidar_link` 与 `base_link → imu_link` 两处静态外参，由唯一 `robot_state_publisher` 统一向 `/tf_static` 与 `/robot_description` 发布；
+   - 在唯一顶层入口 `src/bringup/launch/robot.launch.py` 中通过向上探测含 `src/config/robot.yaml` 的仓库根（支持 `GWC_CONFIG_DIR` 覆盖）实现零硬编码路径，并以 `ParameterValue(Command(...), value_type=str)` 避免 ROS 2 Humble 将 URDF XML 误解析为 YAML；
+   - 在 `src/config/description/robot.rviz` 中将 `/robot_description` 订阅耐久策略设为 `Transient Local`，保证后启动 RViz 稳定渲染车身模型。
+
+3. **【防范的故障类型】**
+   - 防范外参在 URDF、YAML、launch 间多头维护导致静态 TF 与算法配置漂移；
+   - 防范重复发布同一 TF 引发位姿鬼畜闪跳与 `livox_frame` 遗留命名错配；
+   - 防范依赖外部 `.stl` 网格包或硬编码 `/home/<user>` 路径导致跨机启动失败；
+   - 防范 `Volatile` QoS 订阅 `/robot_description` 引发 RViz 模型空白。
+
+4. **【影响范围与验证结论】**
+   - 新增与调整文件：`src/config/description/robot.urdf.xacro`、`src/config/description/robot.rviz`、`src/bringup/launch/robot.launch.py`、`src/bringup/package.xml`、`src/bringup/setup.py`，并同步更新 `docs/ARCHITECTURE.md`、`docs/重构指南.md`（命名统一为 `robot.urdf.xacro` / `robot.rviz`）。
+   - 验证结论：`xacro` 展开零报错；`scripts/setup_env.sh` 依赖检查全绿；`colcon build --symlink-install` 6 包全绿（0.90s）；`ros2 launch bringup robot.launch.py rviz:=true` 正常加载 `base_link`、`imu_link`、`lidar_link` 并启动 RViz2；`view_frames` 输出 TF 树仅含 `base_link → lidar_link` 与 `base_link → imu_link`；`tf2_echo base_link lidar_link` 实测 `[0.000, 0.000, 0.515]` 与真值一致。

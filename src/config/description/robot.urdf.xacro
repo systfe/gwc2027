@@ -1,0 +1,186 @@
+<?xml version="1.0"?>
+<!--
+  gwc2027 同构双车（1 号车 / 2 号车）机身模型与静态外参唯一真值源。
+  坐标系与量纲约定（严格遵循 REP-103 / REP-105）：
+    - 长度单位统一为米，角度单位统一为弧度；
+    - base_link 原点位于底盘几何中心在地面上的投影点（z = 0 即地面）；
+    - +X 朝车头正前方，+Y 朝车体正左方，+Z 竖直向上；
+    - 全库仅在此处定义 base_link -> lidar_link 与 base_link -> imu_link 静态外参。
+  注意：以下车身尺寸与传感器外参为参照旧配置的暂估初值，实车到位测量/标定后直接更新此处常量。
+-->
+<robot name="gwc_robot2027" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <!-- ==================== 车身物理尺寸（暂估初值，单位：米） ==================== -->
+  <xacro:property name="chassis_length" value="0.50" />
+  <xacro:property name="chassis_width" value="0.48" />
+  <xacro:property name="chassis_height" value="0.24" />
+  <xacro:property name="chassis_clearance" value="0.06" />
+
+  <xacro:property name="wheel_radius" value="0.06" />
+  <xacro:property name="wheel_width" value="0.04" />
+  <xacro:property name="wheel_offset_x" value="${chassis_length / 2.0 - 0.08}" />
+  <xacro:property name="wheel_offset_y" value="${chassis_width / 2.0 - 0.02}" />
+
+  <!-- ==================== 速腾 RSBP 32 线外观尺寸（单位：米） ==================== -->
+  <xacro:property name="lidar_radius" value="0.05" />
+  <xacro:property name="lidar_base_height" value="0.06" />
+  <xacro:property name="mast_radius" value="0.02" />
+
+  <!-- ==================== 传感器静态外参唯一真值（暂估初值，单位：米 / 弧度） ==================== -->
+  <!-- base_link -> lidar_link：lidar_z 为 RSBP 光学中心实测离地高度 -->
+  <xacro:property name="lidar_x" value="0.0" />
+  <xacro:property name="lidar_y" value="0.0" />
+  <xacro:property name="lidar_z" value="0.515" />
+  <xacro:property name="lidar_roll" value="0.0" />
+  <xacro:property name="lidar_pitch" value="0.0" />
+  <xacro:property name="lidar_yaw" value="0.0" />
+
+  <!-- base_link -> imu_link：暂按旧外参中 IMU 紧邻雷达底座位置估算，实车按 CAD/标定结果替换 -->
+  <xacro:property name="imu_x" value="0.011" />
+  <xacro:property name="imu_y" value="0.009" />
+  <xacro:property name="imu_z" value="0.514" />
+  <xacro:property name="imu_roll" value="0.0" />
+  <xacro:property name="imu_pitch" value="0.0" />
+  <xacro:property name="imu_yaw" value="0.0" />
+
+  <!-- 由上述真值单源推导支架几何，保证改动 lidar_z 时支架自动贴合不穿模 -->
+  <xacro:property name="chassis_top" value="${chassis_clearance + chassis_height}" />
+  <xacro:property name="mast_height" value="${lidar_z - lidar_base_height - chassis_top}" />
+
+  <!-- ==================== 公共材质 ==================== -->
+  <material name="chassis_body">
+    <color rgba="0.72 0.76 0.80 0.85" />
+  </material>
+  <material name="front_marker">
+    <color rgba="0.90 0.18 0.18 1.0" />
+  </material>
+  <material name="wheel_rubber">
+    <color rgba="0.16 0.16 0.18 1.0" />
+  </material>
+  <material name="mast_metal">
+    <color rgba="0.45 0.48 0.52 1.0" />
+  </material>
+  <material name="lidar_base">
+    <color rgba="0.12 0.12 0.14 1.0" />
+  </material>
+  <material name="lidar_dome">
+    <color rgba="0.10 0.45 0.85 0.95" />
+  </material>
+  <material name="lidar_front">
+    <color rgba="1.0 0.55 0.0 1.0" />
+  </material>
+  <material name="imu_board">
+    <color rgba="0.15 0.72 0.30 1.0" />
+  </material>
+
+  <!-- ==================== base_link（车身主体、四轮视觉占位与雷达立柱） ==================== -->
+  <!-- 所有车体外观均挂在 base_link 下，避免引入冗余轮子 link 污染 TF 树 -->
+  <link name="base_link">
+    <visual>
+      <origin xyz="0 0 ${chassis_clearance + chassis_height / 2.0}" rpy="0 0 0" />
+      <geometry>
+        <box size="${chassis_length} ${chassis_width} ${chassis_height}" />
+      </geometry>
+      <material name="chassis_body" />
+    </visual>
+
+    <!-- 车头 +X 方向醒目标记，便于 RViz 一眼确认前进方向 -->
+    <visual>
+      <origin xyz="${chassis_length / 2.0 + 0.015} 0 ${chassis_clearance + chassis_height / 2.0}" rpy="0 0 0" />
+      <geometry>
+        <box size="0.03 0.16 0.04" />
+      </geometry>
+      <material name="front_marker" />
+    </visual>
+
+    <!-- 雷达支架立柱 -->
+    <visual>
+      <origin xyz="${lidar_x} ${lidar_y} ${chassis_top + mast_height / 2.0}" rpy="0 0 0" />
+      <geometry>
+        <cylinder radius="${mast_radius}" length="${mast_height}" />
+      </geometry>
+      <material name="mast_metal" />
+    </visual>
+
+    <!-- 四个轮子视觉占位（底缘刚好贴合 z = 0 地面） -->
+    <visual>
+      <origin xyz="${wheel_offset_x} ${wheel_offset_y} ${wheel_radius}" rpy="1.5707963 0 0" />
+      <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}" /></geometry>
+      <material name="wheel_rubber" />
+    </visual>
+    <visual>
+      <origin xyz="${wheel_offset_x} ${-wheel_offset_y} ${wheel_radius}" rpy="1.5707963 0 0" />
+      <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}" /></geometry>
+      <material name="wheel_rubber" />
+    </visual>
+    <visual>
+      <origin xyz="${-wheel_offset_x} ${wheel_offset_y} ${wheel_radius}" rpy="1.5707963 0 0" />
+      <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}" /></geometry>
+      <material name="wheel_rubber" />
+    </visual>
+    <visual>
+      <origin xyz="${-wheel_offset_x} ${-wheel_offset_y} ${wheel_radius}" rpy="1.5707963 0 0" />
+      <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}" /></geometry>
+      <material name="wheel_rubber" />
+    </visual>
+
+    <collision>
+      <origin xyz="0 0 ${chassis_clearance + chassis_height / 2.0}" rpy="0 0 0" />
+      <geometry>
+        <box size="${chassis_length} ${chassis_width} ${chassis_height}" />
+      </geometry>
+    </collision>
+  </link>
+
+  <!-- ==================== lidar_link（速腾 RSBP 32 线，穹顶朝上） ==================== -->
+  <link name="lidar_link">
+    <!-- 雷达圆柱底座 -->
+    <visual>
+      <origin xyz="0 0 ${-lidar_base_height / 2.0}" rpy="0 0 0" />
+      <geometry>
+        <cylinder radius="${lidar_radius}" length="${lidar_base_height}" />
+      </geometry>
+      <material name="lidar_base" />
+    </visual>
+    <!-- 顶部半球穹顶：球心与光学中心重合，上半球凸出底座表示穹顶朝上 -->
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <sphere radius="${lidar_radius}" />
+      </geometry>
+      <material name="lidar_dome" />
+    </visual>
+    <!-- 雷达 +X 零度前向标记 -->
+    <visual>
+      <origin xyz="${lidar_radius} 0 ${-lidar_base_height / 2.0}" rpy="0 0 0" />
+      <geometry>
+        <box size="0.02 0.015 0.015" />
+      </geometry>
+      <material name="lidar_front" />
+    </visual>
+  </link>
+
+  <joint name="base_to_lidar" type="fixed">
+    <parent link="base_link" />
+    <child link="lidar_link" />
+    <origin xyz="${lidar_x} ${lidar_y} ${lidar_z}" rpy="${lidar_roll} ${lidar_pitch} ${lidar_yaw}" />
+  </joint>
+
+  <!-- ==================== imu_link（IMU 传感器坐标系） ==================== -->
+  <link name="imu_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <box size="0.04 0.03 0.015" />
+      </geometry>
+      <material name="imu_board" />
+    </visual>
+  </link>
+
+  <joint name="base_to_imu" type="fixed">
+    <parent link="base_link" />
+    <child link="imu_link" />
+    <origin xyz="${imu_x} ${imu_y} ${imu_z}" rpy="${imu_roll} ${imu_pitch} ${imu_yaw}" />
+  </joint>
+
+</robot>
