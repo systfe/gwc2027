@@ -134,3 +134,27 @@
    - 新增与修改文件：`colcon.meta`、`deps.repos`、`scripts/{setup_env.sh,record_run.sh}`、`src/config/robot.yaml`、`src/config/description/robot.rviz`、`src/bringup/{package.xml,launch/robot.launch.py}`、`docs/{ARCHITECTURE.md,重构指南.md,HANDOFF.md}`。
    - 验证结论：`scripts/setup_env.sh` 幂等拉取 `rslidar_msg` 与 `rslidar_sdk`（含 `rs_driver`）且 `rosdep` 全绿；`colcon build --symlink-install --parallel-workers 7` 8 包全绿（13.2s），`flags.make` 确认 `XYZIRT` 与 `ENABLE_STAMP_WITH_LOCAL` 生效且 `src/third_party/` 零改动；`robot.launch.py` 在 CycloneDDS 下活跃节点无同名告警；离线 RSBP v3 DIFOP/MSOP + IMU5 回环实测 `/rslidar_points` 频率 9.9 Hz、`frame_id=lidar_link`、6 字段 `['x','y','z','intensity','ring','timestamp']`（`point_step=26`）、与宿主机 UTC 差值 0.102s、0.20 m 近距噪点 0 泄漏（2880 个 2.00 m 有效点全部保留）；`scripts/record_run.sh` 完整写入 `/rslidar_points`（10 帧）与 `/imu`（55 帧）至 MCAP；`SIGINT` 退出零残留进程。
    - 留待实车补测：接入真实 RSBP 雷达实测 `ros2 topic hz /rslidar_points` 与 RViz 可视化，核对点云与 `/imu` 时间差（若差整 28800 秒说明雷达为 RSBP v4 固件，需将 `colcon.meta` 的 `ENABLE_STAMP_WITH_LOCAL` 改为 `OFF` 重编）；录制首段实车标准 MCAP（含点云 + IMU）并按实车立柱/伸缩臂视野微调 `min_distance`。
+
+---
+
+## 2026-12-06 — 完成步 5：FAST-LIMO 主定位接入、外参单源注入与完整 REP-105 TF 链验收
+
+1. **【改动原因与背景】**
+   旧项目采用 `fast_LIMO` 的 `ros2-humble-relocation` 分支并手工修改 9 个文件，硬绑 apt 缺失的 `nano_gicp`/`KISS-Matcher`/`ROBIN`，在 YAML 与 URDF 间多头维护外参，且在 `bringup_real_16_fast_limo.launch.py` 中挂了 `small_gicp_relocalization` 却默认 `gicp_lock_to_start_pose=True` 伪装重定位。此外查实上游 `fast_LIMO` 订阅 `/imu` 为 `RELIABLE` QoS 且未开 `qos_overrides`，与步 2 `/imu` 的 `BEST_EFFORT` 存在兼容冲突。步 5 需以零上游源码改动接入主定位并打通完整 `map -> odom -> base_link` TF 树。
+
+2. **【深层机理】**
+   - 锁定上游正式 tag `fast_LIMO` `ros2-v2.1.0`（仅依赖本机已有 PCL 1.12 / Eigen3 / OpenMP），零第三方源码改动隔离于 `src/third_party/`；
+   - 在 `src/localization/launch/localization.launch.py` 中于启动期展开 `src/config/description/robot.urdf.xacro` 解析 `base_to_lidar` 与 `base_to_imu` 静态关节的 `(xyz, rpy)` 并转换为行优先 3×3 旋转矩阵，覆盖注入 `fast_limo_multi_exec` 参数，彻底消除外参多头漂移；同时重映射 `/fast_limo/state -> /odom` 与 `/fast_limo/pointcloud -> /localization/cloud`；
+   - 将 `stm32_imu_node` 的 `/imu` 发布 QoS 调整为浅队列 `RELIABLE + VOLATILE`（`depth=10`，与 `rslidar_sdk` 一致），单机 CycloneDDS 下无网络重传阻塞，同时兼容 `fast_LIMO`（`RELIABLE` 订阅）与 RViz 等 `BEST_EFFORT` 订阅者（详见 `docs/adr/0005-localization-fast-limo-and-relocalization.md`）；
+   - 按 `ADR-0005` 在 3.1×2.6 m 固定发车小场地暂不引入先验点云重定位与轮速融合：`nav` 模式显式读取 `src/config/fields/<field>.yaml` 的 `start_pose` 发布 `map -> odom`，`mapping` 模式发布单位阵 `map -> odom`，并通过 `robot.launch.py` 的 `localization:=true` / `mode:=nav|mapping` 统一编排。
+
+3. **【防范的故障类型】**
+   - 防范 `/imu` 发布 `BEST_EFFORT` 与 `fast_LIMO` 订阅 `RELIABLE` 不匹配导致 LIO 静默收不到 IMU 数据；
+   - 防范外参在 URDF 与 LIO YAML 两处分叉导致重力/点云配准漂移与 LIO 发散；
+   - 防范步 4 `ts_first_point=true` 与 `fast_LIMO` `end_of_sweep` 配置错配，以及 `gicp_lock_to_start_pose=True` 类伪重定位隐藏真实定位边界；
+   - 防范冷门第三方依赖（`nano_gicp`/`KISS-Matcher`/`ROBIN`）拖慢跨机环境重建。
+
+4. **【影响范围与验证结论】**
+   - 新增与修改文件：`deps.repos`、`src/driver_control/driver_control/imu_node.py`、`src/config/robot.yaml`、`src/config/fields/cd1.yaml`、`src/config/description/robot.rviz`、`src/localization/{CMakeLists.txt,package.xml,config/fast_limo_nav.yaml,config/fast_limo_mapping.yaml,launch/localization.launch.py}`、`src/bringup/{package.xml,launch/robot.launch.py}`、`docs/adr/0005-localization-fast-limo-and-relocalization.md`、`docs/{ARCHITECTURE.md,重构指南.md,HANDOFF.md}`。
+   - 验证结论：用户实测 `setup_env.sh` 拉取 `fast_LIMO` `ros2-v2.1.0`、`colcon build` 全绿、`ros2 launch bringup robot.launch.py mode:=nav` 全部 7 个节点（含 `/fast_limo`、`/map_to_odom_broadcaster`）正常上线，`/imu` 与 `/rslidar_points` 均为 `RELIABLE/VOLATILE` 双向匹配，`/odom` 发布在线，`tf2_echo map odom` 稳定输出 `[0.000, 0.000, 0.000]`；进一步离线合成 3.1×2.6 m 四面墙 RSBP v3 + 1g IMU5 回环实测 `fast_limo` 完成 3 秒校准并输出 `/odom`（151 帧）与 `/localization/cloud`（10 帧），完整 TF 链 `map -> odom -> base_link` 畅通且静止总漂移 `0.0000 m`；`mode:=mapping` 启动验证通过且退出零残留。
+   - 留待实车补测：接入实车完成静止 10 分钟漂移、绕场闭环误差与故意快转抗发散三项量化实测；用标定后的实车外参回写 `src/config/description/robot.urdf.xacro`；若实车长时漂移超标，再按 `ADR-0005` 升级真实先验地图重定位替换 `map_to_odom_broadcaster`。

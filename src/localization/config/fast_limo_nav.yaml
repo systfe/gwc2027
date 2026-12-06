@@ -1,0 +1,109 @@
+# FAST-LIMO 导航定位模式参数（适用 3.1x2.6 m 室内场地 + 速腾 RSBP 32 线 XYZIRT）
+# 单一真值源约束：
+#   - 输入话题（topics.input.*）、线程数（num_threads）及传感器外参（extrinsics.*）
+#     均由 localization.launch.py 在启动时从 src/config/robot.yaml 与 robot.urdf.xacro 自动覆盖注入，
+#     严禁在本文件中手工维护第二份外参。
+
+fast_limo:
+  ros__parameters:
+    topics:
+      input:
+        lidar: /rslidar_points
+        imu: /imu
+
+    frames:
+      # 严格遵守 REP-105：LIO 仅负责 odom -> base_link，map -> odom 由外层显式发布
+      world: odom
+      body: base_link
+      tf_pub: true
+
+    num_threads: 4
+
+    # 速腾 XYZIRT 点云携带 FLOAT64 timestamp 字段，对应 FAST-LIMO 内部 HESAI 分支（值为 2）
+    sensor_type: 2
+
+    debug: false
+    verbose: false
+
+    # 导航期关闭在线外参估计以保证重复性；更换硬件安装后可离线单次标定并回写 robot.urdf.xacro
+    estimate_extrinsics: false
+    # 雷达与 IMU 均走宿主机 PTP 同一时间基准，关闭粗略自动时偏补偿避免引入抖动
+    time_offset: false
+    # 步 4 配置 ts_first_point=true（首点打戳），此处必须与驱动对齐设为 false
+    end_of_sweep: false
+
+    calibration:
+      # 上电静止期间自动对齐重力方向并估计陀螺/加计零偏（实车须静止等待校准完成再发车）
+      gravity_align: true
+      accel: true
+      gyro: true
+      time: 3.0
+
+    # 以下外参仅为占位默认值，启动时由 localization.launch.py 从 robot.urdf.xacro 单源注入
+    extrinsics:
+      imu:
+        t: [0.0, 0.0, 0.0]
+        R: [1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0]
+      lidar:
+        t: [0.0, 0.0, 0.0]
+        R: [1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0]
+
+    intrinsics:
+      accel:
+        bias: [0.01, 0.01, 0.01]
+        sm: [1.0, 0.0, 0.0,
+             0.0, 1.0, 0.0,
+             0.0, 0.0, 1.0]
+      gyro:
+        bias: [0.01, 0.01, 0.01]
+
+    filters:
+      # 作用在原始 lidar_link 坐标系下（setNegative=true 剔除盒内车身/立柱/伸缩臂自身点）
+      cropBox:
+        active: true
+        box:
+          min: [-0.35, -0.30, -0.55]
+          max: [0.35, 0.30, 0.15]
+
+      # 3.1x2.6 m 小场地保留较细体素粒度，防止货架与墙面平面特征过度稀疏
+      voxelGrid:
+        active: true
+        leafSize: [0.20, 0.20, 0.20]
+
+      # 球形近距剔除，在紧贴货架时仍保留近处有效结构特征
+      minDistance:
+        active: true
+        value: 0.45
+
+      FoV:
+        active: false
+        value: 180.0
+
+      rateSampling:
+        active: false
+        value: 4
+
+    iKFoM:
+      MAX_NUM_ITERS: 3
+      MAX_NUM_MATCHES: 8000
+      MAX_NUM_PC2MATCH: 15000
+      LIMITS: 0.001
+
+      Mapping:
+        NUM_MATCH_POINTS: 5
+        MAX_DIST_PLANE: 2.0
+        PLANES_THRESHOLD: 5.0e-2
+        Octree:
+          bucket_size: 2
+          min_extent: 0.15
+          downsampling: true
+
+      covariance:
+        gyro: 0.0001
+        accel: 0.01
+        bias_gyro: 0.00001
+        bias_accel: 0.0001

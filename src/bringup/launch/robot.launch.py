@@ -5,9 +5,16 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, SetEnvironmentVariable
+from launch.actions import (
+    DeclareLaunchArgument,
+    ExecuteProcess,
+    IncludeLaunchDescription,
+    SetEnvironmentVariable,
+)
 from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -128,6 +135,10 @@ def generate_launch_description() -> LaunchDescription:
     ptp_default_enabled = (
         "true" if isinstance(ptp_cfg, dict) and bool(ptp_cfg.get("enabled", False)) else "false"
     )
+    loc_cfg = robot_cfg.get("localization")
+    default_mode = (
+        str(loc_cfg.get("mode", "nav")).strip() if isinstance(loc_cfg, dict) else "nav"
+    ) or "nav"
     rslidar_config_path = _render_rslidar_runtime_config(robot_cfg)
 
     # 默认启用 CycloneDDS 避免 Humble FastDDS 大帧点云掉帧；不死绑有线网卡以免离线/Wi-Fi 受阻
@@ -155,6 +166,16 @@ def generate_launch_description() -> LaunchDescription:
         "lidar",
         default_value="true",
         description="是否启动速腾 RSBP 雷达驱动节点（rslidar_sdk）",
+    )
+    declare_localization = DeclareLaunchArgument(
+        "localization",
+        default_value="true",
+        description="是否启动定位模块（localization / FAST-LIMO）",
+    )
+    declare_mode = DeclareLaunchArgument(
+        "mode",
+        default_value=default_mode,
+        description="运行模式：nav（导航定位）或 mapping（建图），默认读取 robot.yaml",
     )
     declare_ptp = DeclareLaunchArgument(
         "ptp",
@@ -210,6 +231,21 @@ def generate_launch_description() -> LaunchDescription:
         parameters=[{"config_path": str(rslidar_config_path)}],
     )
 
+    localization_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            str(
+                Path(get_package_share_directory("localization"))
+                / "launch"
+                / "localization.launch.py"
+            )
+        ),
+        condition=IfCondition(LaunchConfiguration("localization")),
+        launch_arguments={
+            "mode": LaunchConfiguration("mode"),
+            "config_path": str(robot_yaml_path),
+        }.items(),
+    )
+
     rviz_node = Node(
         condition=IfCondition(LaunchConfiguration("rviz")),
         package="rviz2",
@@ -226,12 +262,15 @@ def generate_launch_description() -> LaunchDescription:
             declare_imu,
             declare_chassis,
             declare_lidar,
+            declare_localization,
+            declare_mode,
             declare_ptp,
             robot_state_publisher_node,
             ptp_process,
             imu_node,
             chassis_node,
             lidar_node,
+            localization_launch,
             rviz_node,
         ]
     )

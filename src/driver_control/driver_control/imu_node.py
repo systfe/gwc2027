@@ -2,7 +2,7 @@
 
 职责边界：
   - 从唯一运行配置 src/config/robot.yaml 加载端口、话题、frame_id 与时间戳策略；
-  - 使用 BEST_EFFORT 传感器 QoS 向规范话题 /imu 发布 sensor_msgs/Imu；
+  - 向规范话题 /imu 发布 sensor_msgs/Imu（RELIABLE + VOLATILE，同时兼容 fast_LIMO 与 BEST_EFFORT 订阅者）；
   - 当 timestamp_source 为 ptp 时严格校验 PTP 锁定状态，未锁定直接报错丢帧，严禁静默切回宿主机时间。
 """
 
@@ -17,7 +17,7 @@ import time
 from builtin_interfaces.msg import Time
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Imu
 
 from driver_control.config_loader import load_robot_config
@@ -67,8 +67,15 @@ class Stm32ImuNode(Node):
                 f"仅允许 {VALID_TIMESTAMP_SOURCES}"
             )
 
-        # 使用标准传感器 QoS（BEST_EFFORT + VOLATILE），避免高频 IMU 因可靠重传积压
-        self._publisher = self.create_publisher(Imu, self._topic, qos_profile_sensor_data)
+        # 使用 RELIABLE + VOLATILE（浅队列，与 rslidar_sdk 一致）：
+        # 既兼容不改上游源码的 fast_LIMO（RELIABLE 订阅），又向下兼容 BEST_EFFORT 订阅者（见 ADR-0005）
+        imu_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self._publisher = self.create_publisher(Imu, self._topic, imu_qos)
 
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -86,7 +93,7 @@ class Stm32ImuNode(Node):
         self.get_logger().info(
             f"[阶段: IMU 节点就绪] 监听 UDP {self._bind_address}:{self._port} -> "
             f"话题 {self._topic} (frame_id={self._frame_id}, "
-            f"timestamp_source={self._timestamp_source}, qos=BEST_EFFORT)"
+            f"timestamp_source={self._timestamp_source}, qos=RELIABLE)"
         )
         if self._timestamp_source == "host_receive":
             self.get_logger().warn(

@@ -1,0 +1,95 @@
+# FAST-LIMO 建图模式参数（更细体素与八叉树分辨率，开启中间调试话题便于离线复盘）
+# 输入话题、线程数与外参同样由 localization.launch.py 从 robot.yaml 与 robot.urdf.xacro 单源注入。
+
+fast_limo:
+  ros__parameters:
+    topics:
+      input:
+        lidar: /rslidar_points
+        imu: /imu
+
+    frames:
+      world: odom
+      body: base_link
+      tf_pub: true
+
+    num_threads: 4
+    sensor_type: 2
+
+    debug: true
+    verbose: true
+
+    estimate_extrinsics: false
+    time_offset: false
+    end_of_sweep: false
+
+    calibration:
+      gravity_align: true
+      accel: true
+      gyro: true
+      time: 3.0
+
+    extrinsics:
+      imu:
+        t: [0.0, 0.0, 0.0]
+        R: [1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0]
+      lidar:
+        t: [0.0, 0.0, 0.0]
+        R: [1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0]
+
+    intrinsics:
+      accel:
+        bias: [0.01, 0.01, 0.01]
+        sm: [1.0, 0.0, 0.0,
+             0.0, 1.0, 0.0,
+             0.0, 0.0, 1.0]
+      gyro:
+        bias: [0.01, 0.01, 0.01]
+
+    filters:
+      cropBox:
+        active: true
+        box:
+          min: [-0.35, -0.30, -0.55]
+          max: [0.35, 0.30, 0.15]
+
+      voxelGrid:
+        active: true
+        leafSize: [0.10, 0.10, 0.10]
+
+      minDistance:
+        active: true
+        value: 0.45
+
+      FoV:
+        active: false
+        value: 180.0
+
+      rateSampling:
+        active: false
+        value: 4
+
+    iKFoM:
+      MAX_NUM_ITERS: 4
+      MAX_NUM_MATCHES: 10000
+      MAX_NUM_PC2MATCH: 20000
+      LIMITS: 0.001
+
+      Mapping:
+        NUM_MATCH_POINTS: 5
+        MAX_DIST_PLANE: 2.0
+        PLANES_THRESHOLD: 5.0e-2
+        Octree:
+          bucket_size: 2
+          min_extent: 0.10
+          downsampling: true
+
+      covariance:
+        gyro: 0.0001
+        accel: 0.01
+        bias_gyro: 0.00001
+        bias_accel: 0.0001

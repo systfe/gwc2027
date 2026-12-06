@@ -49,3 +49,8 @@ lidar:
   ts_first_point: true       # true 以每帧首点打戳，false 以尾点打戳（须与 LIO 配置保持一致）
   dense_points: false        # false 保留有序扫描结构，true 丢弃 NaN 点
   queue_length: 1            # 发布队列仅保留最新帧，防止陈旧点云积压毒化 LIO 时序
+
+localization:
+  mode: nav                                # 默认定位模式：nav（按场地 start_pose 发 map->odom）或 mapping（建图模式）
+  odom_topic: /odom                        # 规范里程计输出话题（重映射自 fast_LIMO /fast_limo/state）
+  registered_cloud_topic: /localization/cloud  # 规范配准点云输出话题（重映射自 /fast_limo/pointcloud）

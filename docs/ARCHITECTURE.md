@@ -62,9 +62,9 @@ map ──(localization)──> odom ──(localization)──> base_link
 | `src/config/` | 普通文件夹 | 唯一 `robot.yaml`（入 Git）、`fields/`、`description/`（`robot.urdf.xacro`、静态 TF 外参、标准 `robot.rviz`） | — | 放业务逻辑；在别处重复定义外参 |
 | `src/config/interfaces/` | `ament_cmake` 子包 | 极简跨包自定义 `.msg` / `.srv` | — | 写死舵机业务动作或双车业务字段 |
 | `src/robot_control/` | 普通 Python 文件夹（当前空壳） | 开发者自由编写的 1/2 号车总控逻辑与双车协同，直接 Python 运行 | `config/robot.yaml`、Nav2 Action、`vision`、`driver_control` 通用舵机通道 | 做成 `ament_python` 或 `launch.py`；硬编码绝对路径 |
-| `src/driver_control/` | `ament_python` | `stm32_imu_node`（`/imu`）、`stm32_chassis_node`（100 Hz 合帧 UDP 下发含超时急停与通用执行器透传）；键盘遥控复用系统 `teleop_twist_keyboard` | `/cmd_vel`（`Twist`）、`/actuator_cmd`（`Int32MultiArray`） | 做定位/规划；写死舵机编号映射或固定动作 |
-| `src/localization/` | `ament_cmake` | `map→odom`、`odom→base_link` TF 与 `/odom`（仅含配置与 launch） | 雷达点云、`/imu`、静态 TF | 塞入多套算法源码；发布 `/cmd_vel` |
+| `src/driver_control/` | `ament_python` | `stm32_imu_node`（`/imu`，`RELIABLE+VOLATILE`）、`stm32_chassis_node`（100 Hz 合帧 UDP 下发含超时急停与通用执行器透传）；键盘遥控复用系统 `teleop_twist_keyboard` | `/cmd_vel`（`Twist`）、`/actuator_cmd`（`Int32MultiArray`） | 做定位/规划；写死舵机编号映射或固定动作 |
+| `src/localization/` | `ament_cmake` | `localization.launch.py`（`mode:=nav|mapping`、`fast_limo` 发布 `odom→base_link` / `/odom` / `/localization/cloud`、`map_to_odom_broadcaster` 显式发布 `map→odom`） | `/rslidar_points`、`/imu`、`robot.urdf.xacro` 外参、`fields/<field>.yaml` | 塞入多套算法源码；发布 `/cmd_vel`；隐蔽锁死伪重定位 |
 | `src/navigation/` | `ament_cmake` | `/cmd_vel`（自主导航唯一发布者，与手动键盘遥控互斥） | TF、先验地图、Nav2 Action 目标 | 直接操作底层硬件 |
 | `src/vision/` | `ament_python` | 统一识别结果话题（`interfaces`） | 相机图像、`config/robot.yaml` | 直接控制底盘或舵机 |
 | `src/bringup/` | `ament_python` | 唯一顶层启动入口 `robot.launch.py`、运行录包集成 | 读取 `src/config/robot.yaml` 组装下层模块 | 包含比赛业务逻辑；侵入仿真分支代码 |
-| `src/third_party/` | 外部源码隔离区 | 由 `deps.repos` 锁版本的 `rslidar_sdk`（`v1.5.18` + `rslidar_msg` `v1.5.9`，经根目录 `colcon.meta` 启用 `XYZIRT`，发布 `/rslidar_points`）与选定主 LIO | — | 直接改上游源码打补丁；纳入本库提交 |
+| `src/third_party/` | 外部源码隔离区 | 由 `deps.repos` 锁版本的 `rslidar_sdk`（`v1.5.18` + `rslidar_msg` `v1.5.9`，经根目录 `colcon.meta` 启用 `XYZIRT`，发布 `/rslidar_points`）与主 LIO `fast_LIMO`（`ros2-v2.1.0`） | — | 直接改上游源码打补丁；纳入本库提交 |

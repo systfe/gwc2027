@@ -1,5 +1,5 @@
 # 外部源码依赖清单（拉取至 src/third_party/，不纳入本库 Git 提交）
-# 步 4 锁定 rslidar_sdk（含子模块 rs_driver）与 rslidar_msg；步 5 追加主 LIO
+# 步 4 锁定 rslidar_sdk（含子模块 rs_driver）与 rslidar_msg；步 5 锁定主 LIO fast_LIMO
 repositories:
   rslidar_msg:
     type: git
@@ -9,3 +9,7 @@ repositories:
     type: git
     url: https://github.com/RoboSense-LiDAR/rslidar_sdk.git
     version: v1.5.18
+  fast_LIMO:
+    type: git
+    url: https://github.com/fetty31/fast_LIMO.git
+    version: ros2-v2.1.0
