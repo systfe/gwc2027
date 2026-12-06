@@ -7,9 +7,12 @@
   <maintainer email="gwc2027@example.com">gwc2027</maintainer>
   <license>Apache-2.0</license>
 
+  <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>teleop_twist_keyboard</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

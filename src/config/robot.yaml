@@ -22,3 +22,16 @@ imu:
   gyro_scale: 0.016          # Epson M-G354 陀螺标度因子（单位：度/秒/LSB16）
   accel_scale: 0.2           # Epson M-G354 加计标度因子（单位：毫克/LSB16）
   log_interval: 1.0          # PTP 延迟统计与错误节流日志输出间隔（单位：秒）
+
+chassis:
+  bind_address: 0.0.0.0      # 发送底盘/执行器 UDP 报文的本地绑定地址
+  host_port: 55151           # 本机发送端绑定的 UDP 端口
+  mcu_address: 192.168.1.188 # STM32 控制板 IP（离线回环测试可用独立配置覆盖为 127.0.0.1）
+  mcu_port: 55152            # STM32 接收 UDP 端口
+  tx_interval: 0.01          # 固定下发周期（单位：秒，默认 100 Hz）
+  cmd_vel_topic: /cmd_vel    # 底盘速度订阅话题（自主导航与手动遥控互斥，保持唯一发布者）
+  actuator_topic: /actuator_cmd # 通用执行器/舵机薄通道话题（std_msgs/Int32MultiArray，每 5 整数一槽）
+  action_repeat_frames: 30   # 单次执行器指令连续重发帧数（对抗无 ACK UDP 丢包，须 >= 1）
+  flags: 0                   # STM32 帧头 flags 字段（0~255）
+  ctrl_mode: 0               # STM32 帧头 ctrl_mode 字段（0~255）
+  log_interval: 1.0          # UDP 发送错误节流日志输出间隔（单位：秒）

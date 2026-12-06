@@ -25,6 +25,7 @@ setup(
     entry_points={
         'console_scripts': [
             'imu_node = driver_control.imu_node:main',
+            'chassis_node = driver_control.chassis_node:main',
         ],
     },
 )

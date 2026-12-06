@@ -79,6 +79,11 @@ def generate_launch_description() -> LaunchDescription:
         default_value="true",
         description="是否启动 STM32 UDP IMU 驱动节点",
     )
+    declare_chassis = DeclareLaunchArgument(
+        "chassis",
+        default_value="true",
+        description="是否启动 STM32 底盘与通用执行器 UDP 驱动节点",
+    )
     declare_ptp = DeclareLaunchArgument(
         "ptp",
         default_value=ptp_default_enabled,
@@ -114,6 +119,15 @@ def generate_launch_description() -> LaunchDescription:
         parameters=[{"config_path": str(robot_yaml_path)}],
     )
 
+    chassis_node = Node(
+        condition=IfCondition(LaunchConfiguration("chassis")),
+        package="driver_control",
+        executable="chassis_node",
+        name="stm32_chassis_node",
+        output="screen",
+        parameters=[{"config_path": str(robot_yaml_path)}],
+    )
+
     rviz_node = Node(
         condition=IfCondition(LaunchConfiguration("rviz")),
         package="rviz2",
@@ -127,10 +141,12 @@ def generate_launch_description() -> LaunchDescription:
         [
             declare_rviz,
             declare_imu,
+            declare_chassis,
             declare_ptp,
             robot_state_publisher_node,
             ptp_process,
             imu_node,
+            chassis_node,
             rviz_node,
         ]
     )

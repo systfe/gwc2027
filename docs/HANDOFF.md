@@ -86,3 +86,27 @@
 4. **【影响范围与验证结论】**
    - 新增与修改文件：`src/config/robot.yaml`、`src/driver_control/driver_control/{config_loader,imu_protocol,imu_node}.py`、`src/driver_control/test/test_imu_protocol.py`、`src/driver_control/{package.xml,setup.py}`、`src/bringup/{package.xml,launch/robot.launch.py}`、`scripts/{setup_env.sh,run_ptp.sh,record_run.sh}`、其余 4 包 `package.xml` / `setup.py` 维护者元数据。
    - 验证结论：`scripts/setup_env.sh` 连续两次幂等通过并赋予 `ptp4l` 最小 capabilities；`scripts/run_ptp.sh` 自动探测 `enp8s0` 以普通用户拉起 `ptp4l`（`port 0/1` 初始化正常）且 1 秒超时干净退出无残留；`colcon build --symlink-install` 6 包全绿（0.88s）；`pytest` 4/4 通过；实测 `/imu` QoS 为 `BEST_EFFORT`/`VOLATILE`，未锁帧 `seq=0` 被拦截报 ERROR，500 帧锁定帧 0 丢帧并由 `record_run.sh` 完整写入 MCAP（500 条）。
+
+---
+
+## 2026-12-06 — 完成步 3：STM32 底盘与通用执行器合帧 UDP 驱动及回环验收
+
+1. **【改动原因与背景】**
+   旧底盘桥接 `udp1.py` 内嵌 180 余行多语法字符串解析、19 个命令别名与 `cmd==1 -> motor=2` 静默改写兼容壳，硬编码默认 IP/端口，且缺少对 `NaN`/越界字段的边界校验与 UDP 发送报错节流；旧 `MotorControl.py` 则将舵机编号与业务动作写死；同时经核查 `fake_vel_transform` 为哨兵自旋云台专用、STM32 协议完全单向无编码器回传。步 3 需落地极简、无别名、符合 ADR-0002 薄通道与超时急停安全门控的底盘/执行器驱动，并与顶层启动入口集成。
+
+2. **【深层机理】**
+   - 按 STM32 106 字节定长 UDP 协议将底盘速度 `(vx, vy, wz)` 与 10 槽执行器动作表合帧发送，抽离零 ROS 依赖的纯编解码模块 `chassis_protocol.py`（帧头/载荷/CRC16-Modbus 为小端，单槽 `>BBhhh` 为大端；对外统一 REP-103 量纲，仅在打包/解包边界完成毫米/秒与毫弧度/秒换算）；
+   - 通用执行器通道直接采用 `std_msgs/Int32MultiArray`（每 5 整数 `[type_id, motor, p1, p2, p3]` 映射 1 槽，零自定义 `.msg` 编译开销），保留 30 帧连续重发防线（`action_id=12`）对抗无 ACK 的 UDP 丢包并在倒计时结束后自动清零为 `action_id=0`；
+   - 断联急停超时直接复用 `robot.yaml` 顶层唯一真值 `chassis_cmd_timeout`，采用 `elapsed >= timeout` 失效安全语义（消除 IEEE-754 浮点舍入在边界处的非确定性），对 `NaN`/溢出速度与越界槽位显式报错拒收且不刷新活跃时间戳，并在 `SIGINT`/`ExternalShutdownException` 退出前补发零速空闲保护帧；
+   - 经评估舍弃 `fake_vel_transform` 与无协议依据的 `/wheel_odom`，手动键盘遥控直接复用系统 `teleop_twist_keyboard`（写入 `driver_control/package.xml` 供 `rosdep` 跨机自动安装）。
+
+3. **【防范的故障类型】**
+   - 防范上层导航或遥控崩溃断联后底盘持续沿最后速度失控冲撞（0.3 秒硬超时急停 + 节点退出零速保护帧）；
+   - 防范非法 `NaN`/超量程速度或越界舵机参数被静默截断后触发错误机构动作；
+   - 防范无 ACK 的 UDP 单帧丢失导致执行器漏执行（30 帧重发后自动恢复空闲帧）与断网时 100 Hz 刷屏日志；
+   - 防范字符串别名与硬编码舵机映射导致赛期增删硬件被迫修改底层驱动。
+
+4. **【影响范围与验证结论】**
+   - 新增与修改文件：`src/config/robot.yaml`、`src/driver_control/driver_control/{chassis_protocol,chassis_node}.py`、`src/driver_control/test/test_chassis_protocol.py`、`src/driver_control/{setup.py,package.xml}`、`src/bringup/launch/robot.launch.py`、`docs/{ARCHITECTURE.md,重构指南.md,HANDOFF.md}`。
+   - 验证结论：`colcon build --symlink-install` 6 包全绿；`python3 -m pytest` 8/8 通过（`test_chassis_protocol.py` + `test_imu_protocol.py`），新增文件零 `flake8` 告警；本地 UDP 回环实测 100.0 Hz、0 解码错误，真实 `teleop_twist_keyboard`（PTY）验证前进 `i` / 转向 `j` / 横移 `Shift+L` / 手停 `k` 正常、松键 `0.302s` 自动急停归零；独立脚本经 `/actuator_cmd` 下发 2 槽准确重发 30 帧（`action_id=12`）后自动清零（`action_id=0`）；`motor=256` 与 `NaN` 速度均被 `[指令拒收]` 拦截；进程组 `SIGINT` 返回码 0 且尾帧补发零速保护帧；`ros2 launch bringup robot.launch.py` 正常拉起 `robot_state_publisher`、`stm32_imu_node`、`stm32_chassis_node` 且退出零残留进程。
+   - 留待实车补测：确认 2026/2027 STM32 固件最终 `0x4355` 协议字段、IP/端口及是否新增编码器回传；实车评估 `teleop_twist_keyboard` 长按首击约 0.5 秒系统重复间隔是否影响现场操控手感。
