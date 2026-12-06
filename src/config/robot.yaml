@@ -1,5 +1,24 @@
-robot_id: 1 #车型配置，1/2号
-field: cd1 #使用的场地
-network_interface: auto #有线网卡探测策略，支持显式指定网卡名
-vision_device: auto #推理设备自动选 CUDA/CPU
-chassis_cmd_timeout: 0.3 #无量纲后缀，单位在注释中约定为秒
+# gwc2027 全库唯一运行配置（直接纳入 Git 管理，不设 .example 影子模板）
+# 内部统一量纲约定：长度单位为米，时间单位为秒，角度单位为弧度（硬件原始标度因子在对应注释中注明）。
+
+robot_id: 1              # 同构双车车号（1 号车或 2 号车）
+field: cd1               # 场地配置名（对应 src/config/fields/<field>.yaml）
+network_interface: auto  # 物理有线网卡策略：auto 自动探测唯一有线口，多网卡时请显式填写网卡名（如 enp8s0）
+vision_device: auto      # 视觉推理设备策略：auto 优先 CUDA，无可用独显时回退 CPU
+chassis_cmd_timeout: 0.3 # 底盘控制指令断联急停超时（单位：秒）
+
+ptp:
+  enabled: false             # 是否在顶层 launch 启动时同步托管 ptp4l（实车插网线后设为 true）
+  timestamp_mode: software   # 时间戳模式：software（对应 -S）或 hardware（对应 -H）
+  log_sync_interval: -3      # PTP Sync 报文对数间隔（-3 表示 2^-3 = 0.125 秒，即 8 Hz）
+
+imu:
+  bind_address: 0.0.0.0      # 监听 STM32 IMU UDP 报文的本地地址
+  port: 5600                 # STM32 IMU UDP 端口
+  topic: /imu                # 规范 IMU 话题名（使用 BEST_EFFORT 传感器 QoS）
+  frame_id: imu_link         # 必须与 src/config/description/robot.urdf.xacro 中 imu_link 一致
+  timestamp_source: ptp      # 时间戳来源：ptp（严格要求 PTP 锁定，未锁报错丢帧）或 host_receive（仅限无 PTP 桌面测试）
+  stamp_offset: 0.0          # 附加时间戳补偿偏移（单位：秒）
+  gyro_scale: 0.016          # Epson M-G354 陀螺标度因子（单位：度/秒/LSB16）
+  accel_scale: 0.2           # Epson M-G354 加计标度因子（单位：毫克/LSB16）
+  log_interval: 1.0          # PTP 延迟统计与错误节流日志输出间隔（单位：秒）

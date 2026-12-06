@@ -18,8 +18,8 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='cst',
-    maintainer_email='1656189150@qq.com',
+    maintainer='gwc2027',
+    maintainer_email='gwc2027@example.com',
     description='gwc2027 top-level robot bringup package',
     license='Apache-2.0',
     extras_require={

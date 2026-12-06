@@ -21,7 +21,10 @@ FORCE_UPDATE_ROSDEP="false"
 
 # 纯宿主机精简基础包：不包含 Gazebo 仿真依赖或历史遗留库
 REQUIRED_APT_PACKAGES=(
+  "git"
+  "libcap2-bin"
   "python3-vcstool"
+  "python3-yaml"
   "ros-humble-rosbag2-storage-mcap"
   "ros-humble-rmw-cyclonedds-cpp"
   "linuxptp"
@@ -178,6 +181,39 @@ install_workspace_rosdeps() {
   log_info "工作区 rosdep 依赖检查与安装通过。"
 }
 
+configure_ptp_capabilities() {
+  log_stage "PTP 最小权限免密托管配置"
+
+  local ptp_bin="/usr/sbin/ptp4l"
+  local legacy_sudoers="/etc/sudoers.d/gwc2027-ptp4l"
+  local required_caps="cap_net_bind_service,cap_net_raw,cap_net_admin,cap_sys_time+ep"
+  local current_caps
+
+  if [[ ! -x "${ptp_bin}" ]]; then
+    log_error "未找到可执行文件 ${ptp_bin}，请确认 linuxptp 已正确安装。"
+    exit 1
+  fi
+
+  # 采用 Linux file capabilities 而非 sudo 提权运行：
+  # 使 ptp4l 以普通用户进程运行，确保 ros2 launch / Ctrl+C 关停时不会因权限不足（EPERM）遗留孤儿 root 进程
+  current_caps="$(/usr/sbin/getcap "${ptp_bin}" 2>/dev/null || true)"
+  if [[ "${current_caps}" == *"cap_net_bind_service"* \
+     && "${current_caps}" == *"cap_net_raw"* \
+     && "${current_caps}" == *"cap_net_admin"* \
+     && "${current_caps}" == *"cap_sys_time"* \
+     && ! -e "${legacy_sudoers}" ]]; then
+    log_info "已具备 ${ptp_bin} 所需最小能力权限（${current_caps}），跳过配置。"
+    return 0
+  fi
+
+  sudo /usr/sbin/setcap "${required_caps}" "${ptp_bin}"
+  # 清理早期试验的 sudoers 规则，收拢为单一最小权限机制
+  if [[ -e "${legacy_sudoers}" ]]; then
+    sudo rm -f "${legacy_sudoers}"
+  fi
+  log_info "已为 ${ptp_bin} 配置最小能力权限：$(/usr/sbin/getcap "${ptp_bin}")"
+}
+
 report_host_capabilities() {
   log_stage "本机硬件自动探测摘要"
 
@@ -242,6 +278,7 @@ main() {
   prepare_rosdep
   sync_third_party_sources
   install_workspace_rosdeps
+  configure_ptp_capabilities
   report_host_capabilities
   printf '\n[完成] 环境准备已完成。\n'
 }

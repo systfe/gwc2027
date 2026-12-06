@@ -65,3 +65,24 @@
 4. **【影响范围与验证结论】**
    - 新增与调整文件：`src/config/description/robot.urdf.xacro`、`src/config/description/robot.rviz`、`src/bringup/launch/robot.launch.py`、`src/bringup/package.xml`、`src/bringup/setup.py`，并同步更新 `docs/ARCHITECTURE.md`、`docs/重构指南.md`（命名统一为 `robot.urdf.xacro` / `robot.rviz`）。
    - 验证结论：`xacro` 展开零报错；`scripts/setup_env.sh` 依赖检查全绿；`colcon build --symlink-install` 6 包全绿（0.90s）；`ros2 launch bringup robot.launch.py rviz:=true` 正常加载 `base_link`、`imu_link`、`lidar_link` 并启动 RViz2；`view_frames` 输出 TF 树仅含 `base_link → lidar_link` 与 `base_link → imu_link`；`tf2_echo base_link lidar_link` 实测 `[0.000, 0.000, 0.515]` 与真值一致。
+
+---
+
+## 2026-12-06 — 完成步 2：PTP 最小权限托管与 STM32 UDP IMU 驱动验收
+
+1. **【改动原因与背景】**
+   旧项目需手工输入密码运行硬编码网卡的 `sudo ptp4l -i enp8s0`，且 `stm32imu.py` 在 PTP 失锁时静默回退到宿主机接收时间并以默认 `RELIABLE` QoS 发布 `/imu/data`，实车一旦 PTP 异常会隐蔽诱发 LIO 发散。步 2 需要建立单一配置驱动、严格时间源门禁与无孤儿进程的 PTP/IMU 通道。
+
+2. **【深层机理】**
+   - 将 STM32 `IMU5` UDP 分组包与 Epson M-G354 32-bit 载荷解码抽离为纯 Python 模块 `imu_protocol.py`（边界内统一换算为 REP-103 弧度/秒、米/秒² 与整数纳秒纪元时间）；强制 `timestamp_source=ptp` 下遇到 `ptp_status=0` 抛出 `PtpNotLockedError` 丢帧报错，仅允许显式切换 `host_receive` 进行无 PTP 桌面测试；节点采用 `qos_profile_sensor_data`（`BEST_EFFORT` + `VOLATILE`）发布 `/imu`；
+   - 以 Linux file capabilities（`setcap cap_net_bind_service,cap_net_raw,cap_net_admin,cap_sys_time+ep /usr/sbin/ptp4l`）替代 `sudoers` 提权运行 `ptp4l`，并将 `--uds_address` 指向用户可写目录，使 `ptp4l` 以普通用户进程运行、可随 `ros2 launch` 干净关停且无 `port 0` 权限失败；
+   - 同步适配 ROS 2 Humble 的 `~/.ros/log/` 目录布局（按启动时间戳锚点归档活跃节点日志与最新 launch 子目录），并将全库 6 个包的维护者元数据统一去个人化为 `gwc2027`。
+
+3. **【防范的故障类型】**
+   - 防范 PTP 失锁时静默混入宿主机接收时间导致 IMU/雷达时间轴错位与 LIO 发散；
+   - 防范 `sudo ptp4l` 成为 root 子进程导致普通用户 `ros2 launch` 关停时因 `EPERM` 遗留孤儿进程；
+   - 防范高频 IMU 使用 `RELIABLE` QoS 引发重传阻塞及跨机无 `git`/硬编码网卡名报错。
+
+4. **【影响范围与验证结论】**
+   - 新增与修改文件：`src/config/robot.yaml`、`src/driver_control/driver_control/{config_loader,imu_protocol,imu_node}.py`、`src/driver_control/test/test_imu_protocol.py`、`src/driver_control/{package.xml,setup.py}`、`src/bringup/{package.xml,launch/robot.launch.py}`、`scripts/{setup_env.sh,run_ptp.sh,record_run.sh}`、其余 4 包 `package.xml` / `setup.py` 维护者元数据。
+   - 验证结论：`scripts/setup_env.sh` 连续两次幂等通过并赋予 `ptp4l` 最小 capabilities；`scripts/run_ptp.sh` 自动探测 `enp8s0` 以普通用户拉起 `ptp4l`（`port 0/1` 初始化正常）且 1 秒超时干净退出无残留；`colcon build --symlink-install` 6 包全绿（0.88s）；`pytest` 4/4 通过；实测 `/imu` QoS 为 `BEST_EFFORT`/`VOLATILE`，未锁帧 `seq=0` 被拦截报 ERROR，500 帧锁定帧 0 丢帧并由 `record_run.sh` 完整写入 MCAP（500 条）。

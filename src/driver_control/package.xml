@@ -2,10 +2,14 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>driver_control</name>
-  <version>0.0.0</version>
-  <description>TODO: Package description</description>
-  <maintainer email="1656189150@qq.com">cst</maintainer>
-  <license>TODO: License declaration</license>
+  <version>0.1.0</version>
+  <description>gwc2027 hardware interface package (IMU, chassis, servo passthrough, keyboard teleop)</description>
+  <maintainer email="gwc2027@example.com">gwc2027</maintainer>
+  <license>Apache-2.0</license>
+
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

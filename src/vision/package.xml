@@ -4,7 +4,7 @@
   <name>vision</name>
   <version>0.0.0</version>
   <description>TODO: Package description</description>
-  <maintainer email="1656189150@qq.com">cst</maintainer>
+  <maintainer email="gwc2027@example.com">gwc2027</maintainer>
   <license>TODO: License declaration</license>
 
   <test_depend>ament_copyright</test_depend>

@@ -166,10 +166,12 @@ write_snapshots() {
 
   cp "${ROBOT_CONFIG_FILE}" "${snapshot_dir}/robot.yaml"
 
-  # 采集 Git 版本与本地未提交改动，兼容尚未创建首次提交的新仓库
+  # 采集 Git 版本与本地未提交改动，兼容无 git 命令、无 .git 目录或尚未提交的新仓库
   {
     printf 'recorded_at: %s\n' "$(date --iso-8601=seconds)"
-    if git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if ! command -v git >/dev/null 2>&1; then
+      printf 'git_repo: GIT_NOT_INSTALLED\n'
+    elif git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       printf 'branch: %s\n' "$(git -C "${REPO_ROOT}" symbolic-ref --short HEAD 2>/dev/null || echo 'DETACHED')"
       if git -C "${REPO_ROOT}" rev-parse --verify HEAD >/dev/null 2>&1; then
         printf 'commit: %s\n' "$(git -C "${REPO_ROOT}" rev-parse HEAD)"
@@ -223,23 +225,51 @@ handle_stop_signal() {
 
 archive_ros_logs() {
   local logs_dir="$1"
-  local ros_log_src=""
+  local start_marker="$2"
 
   if [[ -n "${ROS_LOG_DIR:-}" && -d "${ROS_LOG_DIR}" ]]; then
-    ros_log_src="${ROS_LOG_DIR}"
-  elif [[ -d "${HOME}/.ros/log/latest" ]]; then
-    ros_log_src="${HOME}/.ros/log/latest"
+    mkdir -p "${logs_dir}/ros_logs"
+    cp -aL "${ROS_LOG_DIR}/." "${logs_dir}/ros_logs/"
+    log_info "已归档 ROS_LOG_DIR 日志：${ROS_LOG_DIR}"
+    return 0
   fi
 
-  if [[ -n "${ros_log_src}" ]]; then
-    mkdir -p "${logs_dir}/ros_logs"
-    # 解引用软链确保归档目录自包含，不受后续运行覆盖 ~/.ros/log/latest 影响
-    cp -aL "${ros_log_src}/." "${logs_dir}/ros_logs/"
-    log_info "已归档 ROS 2 日志来源：${ros_log_src}"
-  else
-    printf '未发现可用 ROS 2 日志目录（ROS_LOG_DIR 未设置且 ~/.ros/log/latest 不存在）。\n' \
+  local default_ros_log_root="${HOME}/.ros/log"
+  if [[ ! -d "${default_ros_log_root}" ]]; then
+    printf '未发现可用 ROS 2 日志目录（ROS_LOG_DIR 未设置且 %s 不存在）。\n' "${default_ros_log_root}" \
       > "${logs_dir}/ros_logs_note.txt"
-    log_info "未检测到 ~/.ros/log/latest，已在 logs/ros_logs_note.txt 中注明。"
+    log_info "未检测到 ${default_ros_log_root}，已在 logs/ros_logs_note.txt 中注明。"
+    return 0
+  fi
+
+  # ROS 2 Humble 默认不在 ~/.ros/log 下建 latest 软链，而是直接平铺节点 .log 文件及按时间戳命名的 launch 子目录
+  local archived_count=0
+  mkdir -p "${logs_dir}/ros_logs"
+
+  # 1) 归档本次录包期间有写入更新的节点日志文件
+  while IFS= read -r -d '' log_file; do
+    cp -aL "${log_file}" "${logs_dir}/ros_logs/"
+    archived_count=$((archived_count + 1))
+  done < <(find "${default_ros_log_root}" -maxdepth 1 -type f -name '*.log' -newer "${start_marker}" -print0)
+
+  # 2) 归档最近一次启动的 launch 日志子目录（awk 扫描全程不提前断管，避免 pipefail SIGPIPE）
+  local latest_launch_dir
+  latest_launch_dir="$(
+    find "${default_ros_log_root}" -maxdepth 1 -mindepth 1 -type d -printf '%T@ %p\n' \
+      | awk '$1 > max { max = $1; path = substr($0, index($0, " ") + 1) } END { if (path != "") print path }'
+  )"
+  if [[ -n "${latest_launch_dir}" ]]; then
+    cp -aL "${latest_launch_dir}" "${logs_dir}/ros_logs/"
+    archived_count=$((archived_count + 1))
+  fi
+
+  if [[ ${archived_count} -gt 0 ]]; then
+    log_info "已从 ${default_ros_log_root} 归档 ${archived_count} 项最新 ROS 2 日志至 logs/ros_logs/。"
+  else
+    rmdir "${logs_dir}/ros_logs" 2>/dev/null || true
+    printf '本次录包期间 %s 下未发现新增或活跃的 ROS 2 日志。\n' "${default_ros_log_root}" \
+      > "${logs_dir}/ros_logs_note.txt"
+    log_info "未检测到本次运行关联的 ROS 2 日志，已在 logs/ros_logs_note.txt 中注明。"
   fi
 }
 
@@ -262,7 +292,9 @@ main() {
   snapshot_dir="${run_dir}/snapshot"
   record_log="${logs_dir}/record.log"
 
+  local start_marker="${run_dir}/.start_marker"
   mkdir -p "${bag_dir}" "${logs_dir}" "${snapshot_dir}"
+  touch "${start_marker}"
   write_snapshots "${snapshot_dir}"
 
   local bag_cmd=(ros2 bag record -s mcap -o "${bag_output_dir}")
@@ -304,7 +336,8 @@ main() {
   trap - TERM
 
   log_stage "归档 ROS 日志与录制结果核验"
-  archive_ros_logs "${logs_dir}"
+  archive_ros_logs "${logs_dir}" "${start_marker}"
+  rm -f "${start_marker}"
 
   if [[ -f "${bag_output_dir}/metadata.yaml" ]]; then
     log_info "正在生成录包信息摘要（ros2 bag info），请稍候..."

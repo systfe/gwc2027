@@ -13,8 +13,8 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='cst',
-    maintainer_email='1656189150@qq.com',
+    maintainer='gwc2027',
+    maintainer_email='gwc2027@example.com',
     description='TODO: Package description',
     license='TODO: License declaration',
     extras_require={
