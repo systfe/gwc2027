@@ -16,6 +16,9 @@ WORKSPACE_SETUP_SCRIPT="${REPO_ROOT}/install/setup.bash"
 ROBOT_CONFIG_FILE="${REPO_ROOT}/src/config/robot.yaml"
 RECORDINGS_ROOT="${REPO_ROOT}/recordings"
 
+# 默认统一使用 CycloneDDS，与顶层启动栈保持一致，同时允许外部环境变量显式覆盖
+export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+
 # 快照查询 ROS 图结构的等待上限（内部统一时间量纲为秒，避免 DDS 未就绪时阻塞启动）
 GRAPH_QUERY_TIMEOUT=5
 

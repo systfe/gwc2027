@@ -110,3 +110,27 @@
    - 新增与修改文件：`src/config/robot.yaml`、`src/driver_control/driver_control/{chassis_protocol,chassis_node}.py`、`src/driver_control/test/test_chassis_protocol.py`、`src/driver_control/{setup.py,package.xml}`、`src/bringup/launch/robot.launch.py`、`docs/{ARCHITECTURE.md,重构指南.md,HANDOFF.md}`。
    - 验证结论：`colcon build --symlink-install` 6 包全绿；`python3 -m pytest` 8/8 通过（`test_chassis_protocol.py` + `test_imu_protocol.py`），新增文件零 `flake8` 告警；本地 UDP 回环实测 100.0 Hz、0 解码错误，真实 `teleop_twist_keyboard`（PTY）验证前进 `i` / 转向 `j` / 横移 `Shift+L` / 手停 `k` 正常、松键 `0.302s` 自动急停归零；独立脚本经 `/actuator_cmd` 下发 2 槽准确重发 30 帧（`action_id=12`）后自动清零（`action_id=0`）；`motor=256` 与 `NaN` 速度均被 `[指令拒收]` 拦截；进程组 `SIGINT` 返回码 0 且尾帧补发零速保护帧；`ros2 launch bringup robot.launch.py` 正常拉起 `robot_state_publisher`、`stm32_imu_node`、`stm32_chassis_node` 且退出零残留进程。
    - 留待实车补测：确认 2026/2027 STM32 固件最终 `0x4355` 协议字段、IP/端口及是否新增编码器回传；实车评估 `teleop_twist_keyboard` 长按首击约 0.5 秒系统重复间隔是否影响现场操控手感。
+
+---
+
+## 2026-12-06 — 完成步 4：RSBP 雷达驱动隔离接入、XYZIRT 编译注入与离线回环/录包验收
+
+1. **【改动原因与背景】**
+   旧项目将 `rslidar_sdk` 直接拷入主库并手工修改其 `CMakeLists.txt`（改为 `XYZIRT` 与 `ENABLE_STAMP_WITH_LOCAL=ON`），在 `configBP.yaml` 中将 `ros_frame_id` 错标为 `livox_frame` 且独立终端启动，同时缺乏统一 CycloneDDS 配置。步 4 需要以零上游源码修改方式接入速腾 RSBP 32 线，并将雷达参数与自身近距点剔除收口至唯一真值 `src/config/robot.yaml`。
+
+2. **【深层机理】**
+   - 在 `deps.repos` 锁定 `rslidar_msg`（`v1.5.9`）与 `rslidar_sdk`（`v1.5.18`），并在 `scripts/setup_env.sh` 为 `vcs import` 补齐 `--recursive` 与幂等子模块初始化，将完整外部源码隔离在被 `.gitignore` 忽略的 `src/third_party/`；
+   - 利用 `colcon` 默认读取根目录 `colcon.meta` 的机制，向 `rslidar_sdk` 声明式注入 `-DCMAKE_CXX_FLAGS=-UPOINT_TYPE_XYZI -DPOINT_TYPE_XYZIRT`（`<FLAGS>` 位于 `<DEFINES>` 之后，干净覆写上游默认 `XYZI`，保留步 5 `fast_LIMO` 运动去畸变必需的 `ring` 与 `FLOAT64 timestamp`）及 `-DENABLE_STAMP_WITH_LOCAL=ON`（抵消 RSBP v3 YMD 时间戳在 CST UTC+8 下被 `mktime` 偏移 -8 小时的问题）；
+   - 由 `src/bringup/launch/robot.launch.py` 从 `src/config/robot.yaml` 的 `lidar` 段动态渲染运行期 YAML 至 `~/.ros/gwc2027_rslidar_runtime.yaml` 并传给 `rslidar_sdk_node`（不覆盖节点 `name` 以免进程内 `param_handle` 与 `rslidar_points_destination_0` 重名告警）；步 4 直接使用驱动层 `min_distance: 0.35` 剔除近距自身点以保持零拷贝与逐点时间戳完整，复杂 `cropBox + voxelGrid` 交由步 5 主 LIO 内置滤波完成；
+   - 在 `robot.launch.py` 与 `scripts/record_run.sh` 默认启用 `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`（不死绑有线网卡，避免离线或 Wi-Fi 协同受阻），并在 `robot.rviz` 以 `BEST_EFFORT` QoS 订阅 `/rslidar_points`（与驱动 `RELIABLE` 发布者兼容且防界面反压）。
+
+3. **【防范的故障类型】**
+   - 防范修改 `src/third_party/` 源码导致跨机 `vcs import` 丢失 `XYZIRT` 进而引发步 5 LIO 无法去畸变或时间戳偏差 8 小时；
+   - 防范缺少 `--recursive` 导致 `rslidar_sdk/src/rs_driver` 子模块空目录编译失败；
+   - 防范在 `launch` 中强行重命名 `rslidar_sdk_node` 引发单进程双节点同名冲突；
+   - 防范在 LIO 之前插入破坏性体素滤波丢失逐点时间戳，以及死绑未插线网卡导致本机 DDS 通信受阻。
+
+4. **【影响范围与验证结论】**
+   - 新增与修改文件：`colcon.meta`、`deps.repos`、`scripts/{setup_env.sh,record_run.sh}`、`src/config/robot.yaml`、`src/config/description/robot.rviz`、`src/bringup/{package.xml,launch/robot.launch.py}`、`docs/{ARCHITECTURE.md,重构指南.md,HANDOFF.md}`。
+   - 验证结论：`scripts/setup_env.sh` 幂等拉取 `rslidar_msg` 与 `rslidar_sdk`（含 `rs_driver`）且 `rosdep` 全绿；`colcon build --symlink-install --parallel-workers 7` 8 包全绿（13.2s），`flags.make` 确认 `XYZIRT` 与 `ENABLE_STAMP_WITH_LOCAL` 生效且 `src/third_party/` 零改动；`robot.launch.py` 在 CycloneDDS 下活跃节点无同名告警；离线 RSBP v3 DIFOP/MSOP + IMU5 回环实测 `/rslidar_points` 频率 9.9 Hz、`frame_id=lidar_link`、6 字段 `['x','y','z','intensity','ring','timestamp']`（`point_step=26`）、与宿主机 UTC 差值 0.102s、0.20 m 近距噪点 0 泄漏（2880 个 2.00 m 有效点全部保留）；`scripts/record_run.sh` 完整写入 `/rslidar_points`（10 帧）与 `/imu`（55 帧）至 MCAP；`SIGINT` 退出零残留进程。
+   - 留待实车补测：接入真实 RSBP 雷达实测 `ros2 topic hz /rslidar_points` 与 RViz 可视化，核对点云与 `/imu` 时间差（若差整 28800 秒说明雷达为 RSBP v4 固件，需将 `colcon.meta` 的 `ENABLE_STAMP_WITH_LOCAL` 改为 `OFF` 重编）；录制首段实车标准 MCAP（含点云 + IMU）并按实车立柱/伸缩臂视野微调 `min_distance`。

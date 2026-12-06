@@ -35,3 +35,17 @@ chassis:
   flags: 0                   # STM32 帧头 flags 字段（0~255）
   ctrl_mode: 0               # STM32 帧头 ctrl_mode 字段（0~255）
   log_interval: 1.0          # UDP 发送错误节流日志输出间隔（单位：秒）
+
+lidar:
+  type: RSBP                 # 唯一雷达型号：速腾 RSBP 32 线（穹顶朝上）
+  host_address: 0.0.0.0      # 本地监听雷达 UDP 报文的绑定地址
+  msop_port: 6604            # MSOP 点云数据端口
+  difop_port: 7704           # DIFOP 设备信息端口
+  topic: /rslidar_points     # 规范点云话题（完整保留 XYZIRT 逐点时间戳供 LIO 去畸变）
+  frame_id: lidar_link       # 必须与 src/config/description/robot.urdf.xacro 中 lidar_link 一致
+  min_distance: 0.35         # 驱动层近距自身点剔除半径（单位：米；按机身/支架尺寸过滤极近噪点）
+  max_distance: 30.0         # 最远有效量程（单位：米；覆盖室内场地并抑制远距杂点）
+  use_lidar_clock: true      # true 使用雷达 PTP 时钟（实车推荐）；false 仅用于无 PTP 桌面测试
+  ts_first_point: true       # true 以每帧首点打戳，false 以尾点打戳（须与 LIO 配置保持一致）
+  dense_points: false        # false 保留有序扫描结构，true 丢弃 NaN 点
+  queue_length: 1            # 发布队列仅保留最新帧，防止陈旧点云积压毒化 LIO 时序

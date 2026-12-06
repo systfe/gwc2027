@@ -158,8 +158,15 @@ sync_third_party_sources() {
   fi
 
   mkdir -p "${THIRD_PARTY_DIR}"
-  # --skip-existing 保证重复执行脚本时不覆盖已拉取源码目录
-  vcs import --skip-existing "${THIRD_PARTY_DIR}" < "${DEPS_REPOS_FILE}"
+  # --recursive 同步嵌套子模块（如 rslidar_sdk/src/rs_driver），--skip-existing 保持幂等
+  vcs import --recursive --skip-existing "${THIRD_PARTY_DIR}" < "${DEPS_REPOS_FILE}"
+  # 防止已存在仓库在历史拉取时未初始化子模块，幂等补齐嵌套子模块
+  local repo_dir
+  for repo_dir in "${THIRD_PARTY_DIR}"/*; do
+    if [[ -f "${repo_dir}/.gitmodules" ]]; then
+      git -C "${repo_dir}" submodule update --init --recursive
+    fi
+  done
   log_info "已完成 deps.repos 同步（目标隔离目录：${THIRD_PARTY_DIR}）。"
 }
 

@@ -67,4 +67,4 @@ map ──(localization)──> odom ──(localization)──> base_link
 | `src/navigation/` | `ament_cmake` | `/cmd_vel`（自主导航唯一发布者，与手动键盘遥控互斥） | TF、先验地图、Nav2 Action 目标 | 直接操作底层硬件 |
 | `src/vision/` | `ament_python` | 统一识别结果话题（`interfaces`） | 相机图像、`config/robot.yaml` | 直接控制底盘或舵机 |
 | `src/bringup/` | `ament_python` | 唯一顶层启动入口 `robot.launch.py`、运行录包集成 | 读取 `src/config/robot.yaml` 组装下层模块 | 包含比赛业务逻辑；侵入仿真分支代码 |
-| `src/third_party/` | 外部源码隔离区 | 由 `deps.repos` 锁版本的 `rslidar_sdk` 与选定主 LIO | — | 直接改上游源码打补丁；纳入本库提交 |
+| `src/third_party/` | 外部源码隔离区 | 由 `deps.repos` 锁版本的 `rslidar_sdk`（`v1.5.18` + `rslidar_msg` `v1.5.9`，经根目录 `colcon.meta` 启用 `XYZIRT`，发布 `/rslidar_points`）与选定主 LIO | — | 直接改上游源码打补丁；纳入本库提交 |

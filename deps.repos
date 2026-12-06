@@ -1,3 +1,11 @@
 # 外部源码依赖清单（拉取至 src/third_party/，不纳入本库 Git 提交）
-# 步 4 将在此锁定 rslidar_sdk，步 5 锁定主 LIO 版本
-repositories: {}
+# 步 4 锁定 rslidar_sdk（含子模块 rs_driver）与 rslidar_msg；步 5 追加主 LIO
+repositories:
+  rslidar_msg:
+    type: git
+    url: https://github.com/RoboSense-LiDAR/rslidar_msg.git
+    version: v1.5.9
+  rslidar_sdk:
+    type: git
+    url: https://github.com/RoboSense-LiDAR/rslidar_sdk.git
+    version: v1.5.18

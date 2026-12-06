@@ -1,0 +1,10 @@
+# colcon 默认读取本文件，声明式注入第三方包编译参数，严禁修改 src/third_party/ 上游源码
+# rslidar_sdk 选项说明：
+#   - -UPOINT_TYPE_XYZI -DPOINT_TYPE_XYZIRT：启用逐点 ring 与 FLOAT64 timestamp（供步 5 fast_LIMO 去畸变）
+#   - -DENABLE_STAMP_WITH_LOCAL=ON：补偿 RSBP v3 YMD 时间戳在非 UTC 时区（如 CST +08:00）下被 mktime 偏移的问题；
+#     若实车换用 RSBP v4（UTC 纪元格式）导致点云时间比宿主机快整 28800 秒，改 OFF 重编即可。
+names:
+  rslidar_sdk:
+    cmake-args:
+      - -DCMAKE_CXX_FLAGS=-UPOINT_TYPE_XYZI -DPOINT_TYPE_XYZIRT
+      - -DENABLE_STAMP_WITH_LOCAL=ON

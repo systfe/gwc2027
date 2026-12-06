@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, SetEnvironmentVariable
 from launch.conditions import IfCondition
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
@@ -50,6 +50,66 @@ def _require_file(path: Path, label: str) -> Path:
     return path
 
 
+def _render_rslidar_runtime_config(robot_cfg: dict) -> Path:
+    """将唯一运行配置 robot.yaml 中的 lidar 段渲染为 rslidar_sdk 运行期配置。
+
+    写入 ~/.ros/ 而非仓库内，保持源码树洁净且杜绝多头维护第三方 YAML。
+    """
+    lidar_cfg = robot_cfg.get("lidar")
+    if not isinstance(lidar_cfg, dict):
+        raise ValueError("src/config/robot.yaml 缺少 lidar 配置段。")
+
+    min_distance = float(lidar_cfg["min_distance"])
+    max_distance = float(lidar_cfg["max_distance"])
+    if min_distance < 0.0 or max_distance <= min_distance:
+        raise ValueError(
+            f"lidar 距离范围非法：min_distance={min_distance}, max_distance={max_distance}"
+        )
+
+    queue_length = int(lidar_cfg["queue_length"])
+    if queue_length < 1:
+        raise ValueError(f"lidar.queue_length 必须 >= 1，实际={queue_length}")
+
+    sdk_config = {
+        "common": {
+            "msg_source": 1,
+            "send_packet_ros": False,
+            "send_point_cloud_ros": True,
+        },
+        "lidar": [
+            {
+                "driver": {
+                    "lidar_type": str(lidar_cfg["type"]),
+                    "host_address": str(lidar_cfg["host_address"]),
+                    "msop_port": int(lidar_cfg["msop_port"]),
+                    "difop_port": int(lidar_cfg["difop_port"]),
+                    "user_layer_bytes": 0,
+                    "tail_layer_bytes": 0,
+                    "min_distance": min_distance,
+                    "max_distance": max_distance,
+                    "use_lidar_clock": bool(lidar_cfg["use_lidar_clock"]),
+                    "dense_points": bool(lidar_cfg["dense_points"]),
+                    "ts_first_point": bool(lidar_cfg["ts_first_point"]),
+                    "start_angle": 0,
+                    "end_angle": 360,
+                },
+                "ros": {
+                    "ros_frame_id": str(lidar_cfg["frame_id"]),
+                    "ros_send_point_cloud_topic": str(lidar_cfg["topic"]),
+                    "ros_queue_length": queue_length,
+                },
+            }
+        ],
+    }
+
+    ros_home = Path(os.environ.get("ROS_HOME", "").strip() or (Path.home() / ".ros"))
+    ros_home.mkdir(parents=True, exist_ok=True)
+    runtime_path = ros_home / "gwc2027_rslidar_runtime.yaml"
+    with runtime_path.open("w", encoding="utf-8") as file_obj:
+        yaml.safe_dump(sdk_config, file_obj, sort_keys=False)
+    return runtime_path
+
+
 def generate_launch_description() -> LaunchDescription:
     repo_root = _locate_repo_root()
     config_dir = _locate_config_dir(repo_root)
@@ -68,6 +128,13 @@ def generate_launch_description() -> LaunchDescription:
     ptp_default_enabled = (
         "true" if isinstance(ptp_cfg, dict) and bool(ptp_cfg.get("enabled", False)) else "false"
     )
+    rslidar_config_path = _render_rslidar_runtime_config(robot_cfg)
+
+    # 默认启用 CycloneDDS 避免 Humble FastDDS 大帧点云掉帧；不死绑有线网卡以免离线/Wi-Fi 受阻
+    set_rmw_env = SetEnvironmentVariable(
+        name="RMW_IMPLEMENTATION",
+        value=os.environ.get("RMW_IMPLEMENTATION", "").strip() or "rmw_cyclonedds_cpp",
+    )
 
     declare_rviz = DeclareLaunchArgument(
         "rviz",
@@ -83,6 +150,11 @@ def generate_launch_description() -> LaunchDescription:
         "chassis",
         default_value="true",
         description="是否启动 STM32 底盘与通用执行器 UDP 驱动节点",
+    )
+    declare_lidar = DeclareLaunchArgument(
+        "lidar",
+        default_value="true",
+        description="是否启动速腾 RSBP 雷达驱动节点（rslidar_sdk）",
     )
     declare_ptp = DeclareLaunchArgument(
         "ptp",
@@ -128,6 +200,16 @@ def generate_launch_description() -> LaunchDescription:
         parameters=[{"config_path": str(robot_yaml_path)}],
     )
 
+    # rslidar_sdk_node 内部创建 param_handle 与 rslidar_points_destination_0 两个节点，
+    # 不显式覆盖 name 以免被 --ros-args -r __node 映射为同名节点触发告警
+    lidar_node = Node(
+        condition=IfCondition(LaunchConfiguration("lidar")),
+        package="rslidar_sdk",
+        executable="rslidar_sdk_node",
+        output="screen",
+        parameters=[{"config_path": str(rslidar_config_path)}],
+    )
+
     rviz_node = Node(
         condition=IfCondition(LaunchConfiguration("rviz")),
         package="rviz2",
@@ -139,14 +221,17 @@ def generate_launch_description() -> LaunchDescription:
 
     return LaunchDescription(
         [
+            set_rmw_env,
             declare_rviz,
             declare_imu,
             declare_chassis,
+            declare_lidar,
             declare_ptp,
             robot_state_publisher_node,
             ptp_process,
             imu_node,
             chassis_node,
+            lidar_node,
             rviz_node,
         ]
     )
