@@ -29,6 +29,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'wait_ready = bringup.wait_ready:main',
         ],
     },
 )

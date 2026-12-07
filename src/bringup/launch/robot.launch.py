@@ -11,6 +11,7 @@ from launch.actions import (
     DeclareLaunchArgument,
     ExecuteProcess,
     IncludeLaunchDescription,
+    OpaqueFunction,
     SetEnvironmentVariable,
 )
 from launch.conditions import IfCondition
@@ -143,6 +144,9 @@ def generate_launch_description() -> LaunchDescription:
     default_mode = (
         str(loc_cfg.get("mode", "nav")).strip() if isinstance(loc_cfg, dict) else "nav"
     ) or "nav"
+    default_field = str(robot_cfg.get("field", "")).strip()
+    if not default_field:
+        raise ValueError("src/config/robot.yaml 缺少 field 场地名称配置。")
     rslidar_config_path = _render_rslidar_runtime_config(robot_cfg)
 
     # 默认启用 CycloneDDS 避免 Humble FastDDS 大帧点云掉帧；不死绑有线网卡以免离线/Wi-Fi 受阻
@@ -190,6 +194,11 @@ def generate_launch_description() -> LaunchDescription:
         "mode",
         default_value=default_mode,
         description="运行模式：nav（导航定位）或 mapping（建图），默认读取 robot.yaml",
+    )
+    declare_field = DeclareLaunchArgument(
+        "field",
+        default_value=default_field,
+        description="场地配置名（同步透传给 localization 与 navigation，默认读取 robot.yaml）",
     )
     declare_ptp = DeclareLaunchArgument(
         "ptp",
@@ -256,6 +265,7 @@ def generate_launch_description() -> LaunchDescription:
         condition=IfCondition(LaunchConfiguration("localization")),
         launch_arguments={
             "mode": LaunchConfiguration("mode"),
+            "field": LaunchConfiguration("field"),
             "config_path": str(robot_yaml_path),
         }.items(),
     )
@@ -281,6 +291,7 @@ def generate_launch_description() -> LaunchDescription:
             )
         ),
         launch_arguments={
+            "field": LaunchConfiguration("field"),
             "config_path": str(robot_yaml_path),
         }.items(),
     )
@@ -308,6 +319,15 @@ def generate_launch_description() -> LaunchDescription:
         arguments=["-d", str(rviz_config_path)],
     )
 
+    def _validate_selected_field(context):
+        selected_field = LaunchConfiguration("field").perform(context).strip()
+        if not selected_field:
+            raise ValueError("参数 field 不能为空。")
+        field_file = config_dir / "fields" / f"{selected_field}.yaml"
+        if not field_file.is_file():
+            raise FileNotFoundError(f"缺少场地配置文件：{field_file}")
+        return []
+
     return LaunchDescription(
         [
             set_rmw_env,
@@ -319,7 +339,10 @@ def generate_launch_description() -> LaunchDescription:
             declare_navigation,
             declare_vision,
             declare_mode,
+            declare_field,
             declare_ptp,
+            # 在拉起任何子节点前先校验场地文件存在，避免非法 field 导致先起节点残留
+            OpaqueFunction(function=_validate_selected_field),
             robot_state_publisher_node,
             ptp_process,
             imu_node,

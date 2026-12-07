@@ -163,7 +163,8 @@ def _build_navigation_nodes(context) -> list[Node]:
     if not isinstance(robot_cfg, dict):
         raise ValueError(f"运行配置文件根节点必须为键值映射：{robot_yaml_path}")
 
-    field_name = str(robot_cfg.get("field", "")).strip()
+    requested_field = LaunchConfiguration("field").perform(context).strip()
+    field_name = requested_field or str(robot_cfg.get("field", "")).strip()
     if not field_name:
         raise ValueError("src/config/robot.yaml 缺少 field 场地名称配置。")
 
@@ -290,10 +291,16 @@ def generate_launch_description() -> LaunchDescription:
         default_value="",
         description="可选：覆盖场地配置中的静态地图 YAML 路径",
     )
+    declare_field = DeclareLaunchArgument(
+        "field",
+        default_value="",
+        description="可选：覆盖 robot.yaml 中的 field 场地名（如 cd1/cd2/cd3）",
+    )
     return LaunchDescription(
         [
             declare_config_path,
             declare_map,
+            declare_field,
             OpaqueFunction(function=_build_navigation_nodes),
         ]
     )

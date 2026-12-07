@@ -217,3 +217,60 @@
      - Check 4（实体 V4L2 相机 `camera_device: auto` 接入 `/dev/video0`）：`/camera/image_raw` 65 帧、`/vision/detections` 10 帧，平均推理 **4.63 ms**；
      - Check 5（`bringup robot.launch.py mode:=nav vision:=true` 全栈并发 Nav2 + FAST-LIMO + 驱动 + 视觉）：并发推理 **4.74 ms**、GPU 占用 **6%**、显存 **729 / 8151 MiB**，`v4l2_camera_node` CPU **9.7%** / 内存 **0.3%**，`SIGINT` 约 3.5 s 有序退场零残留。
    - 留待实车补测：接入实车外接 USB 相机（如 C670i）验证 `camera_device` 绑定与帧率/曝光参数；2027 新训练权重到位后放入 `src/vision/weights/` 并更新 `robot.yaml` 的 `vision.model_path`；如需像素到车体系三维投影，再按实车相机安装标定结果将 `camera_link` 外参写入 `robot.urdf.xacro`。
+
+---
+
+## 2026-12-06 — 完成步 8（底层编排阶段）：`bringup` 顶层 `field:=` 透传、就绪门控 `wait_ready` 与全栈任务 + MCAP 录包验收
+
+1. **【改动原因与背景】**
+   旧项目靠 `Qidong.py + commands.json` 弹 6 个终端手动启停并靠 `time.sleep(15)` 盲等，切场地需多处手改。步 8 需让一条 `ros2 launch bringup robot.launch.py` 即可按场地一致拉起全栈，并用基于真实 ROS 计算图/TF 的就绪门控替代固定 `sleep`，再配合独立运行的 `scripts/record_run.sh` 完成“起点 → 货架 → 终点”全程 MCAP 留档验收。按 `AGENTS.md` 红线及用户明确指示，`src/robot_control/` 本阶段继续保持空壳（待用户后续给出参考后再建，且届时在 `robot_client` 预留 `std_msgs/String` 自由 JSON 双车协同话题接口）。
+
+2. **【深层机理】**
+   - **单一入口 `field:=` 校验与透传**：在 `src/localization/launch/localization.launch.py` 与 `src/navigation/launch/navigation.launch.py` 补齐可选 `field` 参数（留空回退 `robot.yaml`），并由 `src/bringup/launch/robot.launch.py` 统一向下透传；同时在 `robot.launch.py` 首个节点前增加 `OpaqueFunction` 前置校验 `src/config/fields/<field>.yaml` 存在，避免非法场地名在已拉起 `robot_state_publisher` 后才报错而遗留孤儿进程；
+   - **无业务就绪门控 `bringup/wait_ready.py`**：通过 `ros2 run bringup wait_ready` 显式探测 `TF(map->odom)`、可选 `TF(map->base_link)`、`/cmd_vel` 唯一发布者 `velocity_smoother` 与订阅者 `stm32_chassis_node`、`/navigate_to_pose` Action Server 及可选 `/vision/detections` 发布者，全部就绪即刻返回 `0`（超时返回 `1` 并列出具体缺失项），零固定 `sleep` 且零业务逻辑侵入；
+   - **录包进程解耦与信号规范**：坚持在独立终端运行 `bash scripts/record_run.sh`（交互终端 `Ctrl+C` 或后台脚本发 `SIGTERM` 触发脚本向 `ros2 bag record` 转发 `SIGINT` 落盘 MCAP 索引），避免与 `robot.launch.py` 互抢 `SIGINT` 或在节点尚未起全时抓空快照。
+
+3. **【防范的故障类型】**
+   - 防范临时切场地时定位 `start_pose` 与 Nav2 静态地图不一致；
+   - 防范非法 `field:=` 在部分节点已启动后才报错导致 `robot_state_publisher` 等孤儿进程残留；
+   - 防范固定 `sleep` 在慢机上抢跑失败或在快机上浪费发车等待时间；
+   - 防范在用户指明结构前擅自在 `src/robot_control/` 预设业务子文件。
+
+4. **【影响范围与验证结论】**
+   - 新增与修改文件：`src/localization/launch/localization.launch.py`、`src/navigation/launch/navigation.launch.py`、`src/bringup/{package.xml,setup.py,launch/robot.launch.py,bringup/wait_ready.py,test/test_wait_ready.py}`、`docs/{ARCHITECTURE.md,重构指南.md,HANDOFF.md}`；`src/robot_control/` 严格维持空壳（仅 `.gitkeep`）。
+   - 验证结论：
+     - `rosdep check` 通过、`colcon build --symlink-install` 9 包全绿、`pytest` **17/17** 通过（`wait_ready` 3 项 + `vision_core` 6 项 + `driver_control` 8 项）；
+     - 非法 `field:=nonexistent_field_xyz` 在拉起任何节点前即报错中止，零残留进程；
+     - 一条 `ros2 launch bringup robot.launch.py mode:=nav field:=cd1 vision:=true`（配合运动学桥）下，`ros2 run bringup wait_ready --require-base-tf --require-vision` 仅 **2.03 s** 即判定全链路就绪；临时验收脚本跑通完整任务：`TO_SHELF_B` 3.76 s 到点（误差 **43.7 mm**）→ `AT_SHELF_B` 发送通用 `/actuator_cmd` 槽位并实收 44 帧实时 `/vision/detections` → `RETURN_HOME` 3.36 s 归位（误差 **49.1 mm**）；全程 `scripts/record_run.sh` 完整归档 **13,161 条** MCAP 消息（覆盖 `/odom` 5993、`/tf` 5998、`/vision/detections` 1006、`/cmd_vel` 152、`/plan` 8、`/tf_static` 3、`/actuator_cmd` 1）与全部快照/日志，`robot.launch.py` `SIGINT` 约 1.0 s 退出零残留。
+   - 留待后续推进：待用户给出 `src/robot_control/` 参考结构后，直接以普通 Python 文件夹方式落地总控与自由 JSON `std_msgs/String` 双车协同通信；并接入实车复验全栈启动与录包。
+
+---
+
+## 2026-12-07 — 完成步 8（总控落地）：`src/robot_control/` 过程式直启架构、三类运动接口与全链路闭环验收
+
+1. **【改动原因与背景】**
+   结合旧 `legacy_gwc/src/robot_move/src` 的 2026 比赛业务架构与 `car1.zip` 的分层整洁度（单一可注入底层客户端），经三轮 `/grill-with-docs` 明确边界（沉淀为 `docs/adr/0006-robot-control-architecture.md` 与 `GLOSSARY.md`）：保持 `src/robot_control/` 为直接用 `python3` 启动的普通目录，不引入刚性 `StateMachine`（避免赛场增改动作牵一发动全身）、删除 1500 行自定义 `PurePursuit`、支持与导航完全解耦的底盘四向直驱，并清理旧 `MotorControl`/`CommControl`/`Camera` 中的冗余 ROS 节点、隐式协议转义、忙等轮询、硬编码路径与 `A/B` 车旧称。
+
+2. **【深层机理】**
+   - **共享单节点可注入适配层（`ros_bridge.py`）**：全总控仅起 1 个 `robot_control_node` + 1 条后台 spin 线程，收口 TF、Nav2 `/navigate_to_pose`、`/spin`、直驱 `/cmd_vel`、`/actuator_cmd`、步 7 视觉话题与 `/fleet/sync`，消灭旧代码 6 节点混建与 `shazou` 每次重建销毁节点的问题，并支持离线 Mock 注入单元测试；
+   - **三类正交运动接口（`drive_control.py`）**：
+     - 导航绝对到点：`move(x, y, yaw)`（`/navigate_to_pose`）与 `turn(yaw)`（最短角换算后走 Nav2 `/spin`）；
+     - 导航车体系相对位移：`rmove(dx, dy, dyaw)`（车体系前正左正换算为 `map` 目标后走 Nav2）与 `rturn(delta_yaw)`（`/spin`）；
+     - 直接相对位移：`forward / backward / left / right` —— 先显式取消活跃 Nav2/Spin 任务保证运行时互斥，再直发 `driver_control` 的 `/cmd_vel` 并以 `TF(odom -> base_link)` 投影闭环计距 + 末端比例减速刹车，确保 `navigation:=false` 无导航时亦可独立精准直驱（缺 `odom` TF 显式拒跑）；
+   - **5 轴真实线协议修正（`motor_control.py`）**：溯源旧 `udp1.py:429` 发现旧 `Shengjiang(h, vel)` 发 `(1, h, 0, vel)` 依赖旧桥隐式转译为 `motor=2`；新实现直接发送步 3 薄通道要求的真实 STM32 槽位 `[1, 2, height, speed, 0]`，全部槽位经 `chassis_protocol.parse_actuator_array` + 106B 帧编码实测通过，并删掉手工 30 帧 `sleep` 循环；
+   - **视觉订阅与外联双通道清理（`vision_client.py`、`comm_control.py`）**：`vision_client` 直接订阅步 7 `/camera/image_raw` 与 `/vision/detections`（消除与 `v4l2_camera` 抢 `/dev/video*` 锁及双份 YOLO 显存）；`comm_control` 保留外置 AI TCP 传图（8 字节 `!Q` 头）+ UDP 收任务与 ACK（以 `Condition.wait` 取代 100% CPU 忙等），双车协同统一走 `/fleet/sync` 自由 JSON 话题；
+   - **底层/上层场地配置分治（`config.py` + `fields/cd1.py`）**：`robot_id(1|2)`、`field` 与话题名唯一读自 `src/config/robot.yaml`，比赛点位归 `src/robot_control/fields/<field>.py`（移除重复 `NAV_START_POSE`），按同一场地名联动。
+
+3. **【防范的故障类型】**
+   - 防范升降电机沿用旧 `(1, height, 0, speed)` 触发步 3 `stm32_chassis_node` `motor <= 255` 越界拒收；
+   - 防范贴近货架（中心净空 0.31 m < 车身外接圆半径 0.346 m）直接原地旋转导致边角撞架（验收中 Nav2 `/spin` 实测主动拦截，已明确须先 `rmove` 退入通道净空再转）；
+   - 防范总控进程直开 `/dev/video0` 与步 7 `v4l2_camera_node` 硬件冲突，以及直驱 `/cmd_vel` 与活跃 Nav2 抢控；
+   - 防范 `colcon` 误将 `src/robot_control/` 识别为 ROS 包破坏普通 Python 目录直启约定。
+
+4. **【影响范围与验证结论】**
+   - 新增与修改文件：`src/robot_control/{__init__.py,config.py,ros_bridge.py,drive_control.py,motor_control.py,vision_client.py,comm_control.py,main.py,fields/__init__.py,fields/cd1.py,tests/test_robot_control.py}`、`docs/adr/0006-robot-control-architecture.md`、`GLOSSARY.md`、`docs/{ARCHITECTURE.md,重构指南.md,HANDOFF.md}`。
+   - 验证结论：
+     - `colcon list` 确认仍为 9 个 ROS 包（`robot_control` 保持普通 Python 目录）；`rosdep check` 与 `colcon build --symlink-install` 全绿；`pytest` **23/23** 全通过（`robot_control` 6 组 + `bringup` 3 项 + `vision` 6 项 + `driver_control` 8 项，含 5 轴槽位步 3 编码校验与真实 TCP/UDP 本地回环）；
+     - 无 Nav2 实测（`robot.launch.py navigation:=false`）：`forward(0.15)→+0.146 m`、`left(0.12)→+0.116 m`、`backward(0.10)→-0.097 m`、`right(0.12)→-0.116 m`（3–4 mm 闭环精度，完全不依赖导航）；
+     - 全栈实测（一条 `robot.launch.py mode:=nav field:=cd1 vision:=true` + `wait_ready` + 面向动作无参数 `main.py` 中的 `demo()` + `scripts/record_run.sh`）：`move` → `rmove/rturn/turn` → 四向直驱 → 5 轴 `/actuator_cmd` → 实时 CUDA `/vision/detections` → `/fleet/sync` 自由 JSON → 归位全部通过，MCAP 完整归档 8 话题，全栈有序退场零残留。
+   - 留待实车补测：接入实车 STM32 核对 5 轴伸缩臂真实行程刻度与方向，接入外置 AI 服务端联调真实比赛流 `python3 src/robot_control/main.py`，并按 2027 真场地标定更新 `fields/cd1.py` 及后续场地文件。

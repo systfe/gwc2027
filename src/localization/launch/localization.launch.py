@@ -201,7 +201,8 @@ def _build_localization_nodes(context) -> list[Node]:
     )
 
     if mode == "nav":
-        field_name = str(robot_cfg.get("field", "")).strip()
+        requested_field = LaunchConfiguration("field").perform(context).strip()
+        field_name = requested_field or str(robot_cfg.get("field", "")).strip()
         if not field_name:
             raise ValueError("src/config/robot.yaml 缺少 field 场地名称配置。")
         map_to_odom_pose = _load_field_start_pose(config_dir, field_name)
@@ -240,10 +241,16 @@ def generate_launch_description() -> LaunchDescription:
         default_value="",
         description="可选：显式指定 robot.yaml 路径（默认自动向上定位 src/config/robot.yaml）",
     )
+    declare_field = DeclareLaunchArgument(
+        "field",
+        default_value="",
+        description="可选：覆盖 robot.yaml 中的 field 场地名（如 cd1/cd2/cd3）",
+    )
     return LaunchDescription(
         [
             declare_mode,
             declare_config_path,
+            declare_field,
             OpaqueFunction(function=_build_localization_nodes),
         ]
     )
