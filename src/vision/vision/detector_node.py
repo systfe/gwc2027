@@ -1,7 +1,7 @@
 """gwc2027 通用 YOLO 视觉识别 ROS 2 节点。
 
 职责边界：
-  - 仅消费标准图像话题（默认 /camera/image_raw，depth=1 BEST_EFFORT 丢弃陈旧帧）；
+  - 仅消费标准图像话题（默认 /camera/image_raw，depth=1 RELIABLE 防大帧丢片且不积压旧帧）；
   - 从唯一运行配置 src/config/robot.yaml 读取 vision_device 与 vision 段参数；
   - 输出业务无关的 interfaces/DetectionArray，按需在有订阅者时输出调试标注图；
   - 严禁在节点内弹窗阻塞（cv2.imshow）、绑定具体商品业务规则或直接控制底盘/执行器。

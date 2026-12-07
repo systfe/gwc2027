@@ -274,3 +274,57 @@
      - 无 Nav2 实测（`robot.launch.py navigation:=false`）：`forward(0.15)→+0.146 m`、`left(0.12)→+0.116 m`、`backward(0.10)→-0.097 m`、`right(0.12)→-0.116 m`（3–4 mm 闭环精度，完全不依赖导航）；
      - 全栈实测（一条 `robot.launch.py mode:=nav field:=cd1 vision:=true` + `wait_ready` + 面向动作无参数 `main.py` 中的 `demo()` + `scripts/record_run.sh`）：`move` → `rmove/rturn/turn` → 四向直驱 → 5 轴 `/actuator_cmd` → 实时 CUDA `/vision/detections` → `/fleet/sync` 自由 JSON → 归位全部通过，MCAP 完整归档 8 话题，全栈有序退场零残留。
    - 留待实车补测：接入实车 STM32 核对 5 轴伸缩臂真实行程刻度与方向，接入外置 AI 服务端联调真实比赛流 `python3 src/robot_control/main.py`，并按 2027 真场地标定更新 `fields/cd1.py` 及后续场地文件。
+
+---
+
+## 2026-12-07 — 完成步 9：零债审计（`/ponytail-debt`）、文档/注释零漂移收口与干净环境跨机可复现验收
+
+1. **【改动原因与背景】**
+   步 0~8 已完成全部核心模块重构与闭环验收，但跨机交付前存在四项收尾风险：① `README.md` 仍为 0 字节空文件，队友拉库后缺少 10 分钟上手入口；② 全库需系统核对 `GLOSSARY.md`、`docs/ARCHITECTURE.md`、`docs/adr/0001~0006`、源码注释与实现是否存在漂移，并做 `/ponytail-debt` 快捷债清账；③ 需用独立干净克隆目录端到端验证“克隆 → 仅改 `robot.yaml` 车号/IP → `setup_env.sh` → 冷编译 → 单测 → 一键拉起 + `wait_ready`”是否严格满足 ≤ 10 分钟且零路径泄漏；④ 遵守 `AGENTS.md` 不为尚未发生的实车故障提前堆砌复杂自检脚本。
+
+2. **【深层机理】**
+   - **全库零漂移与零债收口**：扫描全库跟踪文件与源码注释，确认 `/ponytail-debt` 账本 0 条欠债、`TODO`/`FIXME`/硬编码 `/home/<user>` 路径/遗留禁用包均为 0 命中；同时修正步 5/步 7/步 8 演进后遗留的 3 处过时文字（`src/config/robot.yaml` 第 18 行 IMU QoS 注释、`src/vision/vision/detector_node.py` 第 4 行图像 QoS 文档串、`docs/重构指南.md` 两处“当前空壳”表述），并编写精简版 `README.md`（明确不升级系统 `numpy 1.21.5` 与本地 `.pt` 权重放置约定）；
+   - **隔离干净克隆跨机可复现验证**：将主仓克隆至独立临时目录 `/tmp/gwc2027_clean_clone` 并隔离 `ROS_HOME=/tmp/gwc2027_clean_ros_home`，验证 `deps.repos` 重新拉取 `rslidar_msg`/`rslidar_sdk`（含 `rs_driver` 子模块）/`fast_LIMO`、`colcon.meta` 注入 `XYZIRT` 与 `ENABLE_STAMP_WITH_LOCAL`、全部运行期 YAML（`rslidar`/`nav2`）及 `robot_control.config.load_config()` 自动定位到新克隆根路径而绝不泄漏原仓库路径 `/home/cst/gwc2027`。
+
+3. **【防范的故障类型】**
+   - 防范队友在新机克隆后无启动说明、误升 `numpy>=2` 破坏 `cv_bridge` 或因旧注释误配 IMU/图像 QoS；
+   - 防范仓库内隐含对原开发目录 `/home/cst/gwc2027` 或预置构建产物的隐式依赖，导致跨机冷编译或运行期读错配置/地图路径；
+   - 防范未清账的技术快捷债或未退场孤儿进程带入后续实车调试阶段。
+
+4. **【影响范围与验证结论】**
+   - 新增与修改文件：`README.md`、`src/config/robot.yaml`（注释）、`src/vision/vision/detector_node.py`（文档串）、`docs/{重构指南.md,HANDOFF.md}`。
+   - 验证结论：
+     - `/ponytail-debt` 扫描（`git grep --no-index --exclude-standard -nE '(#|//|/[*]) ?(shortcut|ponytail):'`）：**0 命中**（`No shortcut debt. Clean ledger.`）；全库 `src/` 与 `scripts/` 零 `TODO`/`FIXME`/绝对路径/`enp8s0`/禁用旧包残留；
+     - 独立干净克隆实测（`/tmp/gwc2027_clean_clone`，仅修改 `robot_id: 2` 与 `chassis.mcu_address: 127.0.0.1`）：
+       - `bash scripts/setup_env.sh`（在线拉取 3 个第三方源码仓含子模块 + `rosdep install`）：**26 s**；
+       - 冷编译 `colcon build --symlink-install --parallel-workers 7`（9 包全量，`flags.make` 确认 `POINT_TYPE_XYZIRT` 与 `ENABLE_STAMP_WITH_LOCAL`）：**49.0 s**；
+       - `robot_control.config.load_config()` 确认 `repo_root=/tmp/gwc2027_clean_clone`、`robot_id=2`，全库 `pytest` **23/23 通过（0.60 s）**；
+       - `ros2 launch bringup robot.launch.py mode:=nav` + `ros2 run bringup wait_ready` **0.45 s 通过**（`/cmd_vel` 唯一发布者 `velocity_smoother` → 订阅者 `stm32_chassis_node`、`nav_action=True`、`tf(map->odom)=1`），运行期 YAML 含新克隆地图路径且原仓路径泄漏 **0 处**，`SIGINT` 约 3.5 s 退场零残留，测试目录自动清理；
+       - 全流程总耗时 **81 s**（远低于 10 分钟目标与旧库 > 1 小时编译耗时）；
+     - 主工作区最终门禁：`rosdep check`、`colcon build --symlink-install`（9 包）与 `pytest`（23/23）全部通过，`src/third_party/` 零改动。
+   - 留待实车与实机复验：在全新未预装 ROS/PyTorch 的实体第二台电脑上由队友复走一次 `README.md` 流程；进入实车上电联调（RSBP + STM32 + 外接 USB 相机 + 外置 AI）后，如遇具体现场故障再按需沉淀针对性诊断脚本。
+
+---
+
+## 2026-12-07 — 新增零依赖 Web 启动控制面板（`scripts/panel.py`）与桌面快捷方式支持
+
+1. **【改动原因与背景】**
+   用户希望像旧 `Qidong.py` 一样具备直观的一键启动面板，但旧工具存在 4 类架构问题：生成影子配置 `commands.json`、硬编码路径与明文 `sudo` 密码、把底层拆成 7 个独立终端按钮且缺乏 Nav2/键盘遥控互斥校验、无屏工控机不便操作。现按用户确认方案，提供零外部依赖的单文件 Web 控制面板 `scripts/panel.py`（支持本机浏览器与同局域网手机/笔记本访问，并支持 `--install-desktop` 生成桌面双击图标）。
+
+2. **【深层机理】**
+   - **唯一真值无损联动**：直接读取 `src/config/robot.yaml` 与动态扫描 `src/config/fields/*.yaml`（自动排除 `*_map.yaml` 等非场地文件），通过行级正则原位更新并经 `yaml.safe_load` 回读校验 + 临时文件原子替换回写，100% 保留配置文件全部中文注释，零影子配置；
+   - **四路精简托管与安全互锁**：仅暴露 `stack`（`robot.launch.py`）、`main`（`src/robot_control/main.py`）、`record`（`scripts/record_run.sh`）与 `teleop`（`teleop_twist_keyboard`）四个真正独立的进程入口；`stack` 启动后自动异步运行 `bringup/wait_ready` 探针上报真实 ROS 图与 TF 状态；`stack(mode=nav, navigation=true)` 与 `teleop` 实现双向 HTTP 409 硬互斥；所有受控进程强制白名单参数构造，杜绝局域网任意命令执行风险；
+   - **信号与停机顺序隔离**：`stack`/`main` 按进程组发 `SIGINT` 优雅退出；`record` 仅向 `record_run.sh` 主进程发 `SIGTERM`（由其向 `ros2 bag record` 转发 `SIGINT` 落盘 MCAP 尾部索引并完成日志/摘要归档）；“全部停止”与面板退出严格按 `main/teleop → record → stack` 顺序收尾。
+
+3. **【防范的故障类型】**
+   - 防范影子配置 `commands.json` 与 `robot.yaml` 漂移，或 PyYAML `safe_dump` 抹除 `robot.yaml` 调参注释；
+   - 防范 Nav2 与 `teleop_twist_keyboard` 并发抢占 `/cmd_vel`；
+   - 防范向录包进程组粗暴发 `SIGTERM`/`SIGKILL` 导致 MCAP 索引损坏或收尾归档中断；
+   - 防范局域网监听时暴露任意 shell 命令编辑接口引发安全隐患。
+
+4. **【影响范围与验证结论】**
+   - 新增与修改文件：`scripts/panel.py`、`scripts/test_panel.py`、`README.md`、`docs/HANDOFF.md`。
+   - 验证结论：
+     - `pytest scripts/test_panel.py`（5/5）与全库测试（28/28）全通过（覆盖场地过滤、注释无损回写、非法输入/注入标签拒收与 Nav2/键盘互斥）；
+     - 实测拉起 `scripts/panel.py` 并经 HTTP API 完成全链路演练：`GET /` 200 OK → 启动 `stack`（`mode=nav`）后自动 `wait_ready` **0.45 s PASS** → `teleop` 启动被 **HTTP 409** 拦截 → 实时流式拉取 220 行日志 → `record` 启停完整落盘 `metadata.yaml` 与 `bag_info.txt` → `stop_all` 与面板 `SIGINT` 退出码 `0`、残留 ROS 进程 `0` 个；
+     - `python3 scripts/panel.py --install-desktop` 已生成用户桌面与菜单快捷方式（零硬编码路径入库）。
