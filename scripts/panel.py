@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""gwc2027 零依赖 Web 启动控制面板（本机浏览器与同局域网手机/笔记本均可使用）。
+"""gwc2027 独立桌面启动控制面板（基于系统预装 Gtk3 + WebKit2，零外部端口暴露）。
 
 设计原则：
+  - 独立桌面窗口 + 单实例防重开：经 Gtk.Application 拥有独立 Dock/Alt+Tab 图标，与浏览器和外部插件完全隔离；
   - 唯一配置真值：直接读取并保留注释回写 src/config/robot.yaml，不生成 commands.json 影子文件；
   - 零硬编码：自动向上定位仓库根，动态扫描 src/config/fields/*.yaml，严禁 sudo 明文密码；
-  - 严格安全与优雅退场：Nav2 与键盘遥控双向互斥；ROS/总控按进程组发 SIGINT，录包仅向主进程发
-    SIGTERM 触发其向 ros2 bag 转发 SIGINT 写完 MCAP 尾部索引，面板退出时自动清理全部子进程。
+  - 严格安全与优雅退场：Nav2 与键盘遥控双向互斥；关窗时若有服务运行先弹窗确认，确认后按安全顺序停止全部子进程。
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, urlparse
-import webbrowser
 
 import yaml
 
@@ -48,6 +47,13 @@ SERVICE_LABELS = {
     "record": "运行录包",
     "teleop": "键盘遥控",
 }
+APP_ID = "org.gwc2027.panel"
+WM_CLASS = "gwc2027-panel"
+WINDOW_TITLE = "gwc2027 机器人控制面板"
+WINDOW_ICON = "applications-engineering"
+WINDOW_WIDTH = 1220
+WINDOW_HEIGHT = 820
+APT_GUI_PACKAGES = "python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.0"
 
 
 def locate_repo_root() -> Path:
@@ -268,23 +274,6 @@ def build_ros_shell_cmd(repo_root: Path, inner_cmd: str) -> list[str]:
         f"{inner_cmd}"
     )
     return ["bash", "-c", script]
-
-
-def detect_lan_urls(port: int) -> list[str]:
-    """探测本机可用于局域网访问的 IPv4 地址列表。"""
-    urls: list[str] = []
-    try:
-        output = subprocess.check_output(["hostname", "-I"], text=True, timeout=2).strip()
-        for token in output.split():
-            try:
-                ip_obj = ipaddress.ip_address(token)
-            except ValueError:
-                continue
-            if ip_obj.version == 4 and not ip_obj.is_loopback:
-                urls.append(f"http://{token}:{port}")
-    except Exception:
-        pass
-    return urls
 
 
 class ManagedService:
@@ -757,6 +746,16 @@ class ServiceManager:
             }
             self.services["stack"].append_log(f"[就绪门控] {summary}")
 
+    def running_service_labels(self) -> list[str]:
+        """返回当前仍在运行中的受控服务中文名列表（供关窗前安全确认提示）。"""
+        with self._lock:
+            self._refresh_process_states_unlocked()
+            return [
+                SERVICE_LABELS[name]
+                for name in SERVICE_ORDER
+                if self._is_running_unlocked(name)
+            ]
+
     def stop_all(self) -> dict:
         """按安全顺序全部停止：先停运动下发（main/teleop），再落盘录包（record），最后退底层栈（stack）。"""
         for name in ("main", "teleop", "record", "stack"):
@@ -818,6 +817,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <title>gwc2027 机器人启动控制面板</title>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #0f172a;
     --card: #1e293b;
     --card-border: #334155;
@@ -855,9 +855,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .cfg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   label.inline { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
   select, input[type="text"] {
-    background: #0f172a; color: var(--text); border: 1px solid #475569;
+    background-color: #0f172a; color: var(--text); border: 1px solid #475569;
     border-radius: 7px; padding: 6px 10px; font-size: 13px;
   }
+  /* 禁用 WebKitGTK 原生浅色 menulist 外观，避免深色文字配白底看不清 */
+  select {
+    -webkit-appearance: none; appearance: none;
+    padding-right: 28px; cursor: pointer;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.25L6 7.75l3.5-3.5' stroke='%23cbd5e1' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 9px center;
+  }
+  select option { background-color: #0f172a; color: var(--text); }
   input[type="text"]:focus, select:focus { outline: none; border-color: var(--blue); }
   button {
     border: none; border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 600;
@@ -1301,6 +1309,7 @@ setInterval(pollLogs, 700);
 class PanelHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    block_on_close = False
 
     def __init__(self, server_address: tuple[str, int], manager: ServiceManager) -> None:
         self.manager = manager
@@ -1411,22 +1420,28 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
 
-def install_desktop_shortcut(repo_root: Path, port: int) -> list[Path]:
-    """在当前用户桌面与应用菜单生成双击启动快捷方式（不向仓库写入硬编码路径）。"""
+def render_desktop_entry(repo_root: Path) -> str:
+    """生成无终端黑框的独立桌面快捷方式内容（不向仓库写入硬编码路径）。"""
     script_path = repo_root / "scripts" / "panel.py"
     python_bin = shlex.quote(sys.executable or "/usr/bin/python3")
-    exec_cmd = f"{python_bin} {shlex.quote(str(script_path))} --port {int(port)}"
-    content = (
+    exec_cmd = f"{python_bin} {shlex.quote(str(script_path))}"
+    return (
         "[Desktop Entry]\n"
         "Type=Application\n"
-        "Name=gwc2027 机器人控制面板\n"
-        "Comment=启动 gwc2027 Web 控制面板并打开浏览器\n"
+        f"Name={WINDOW_TITLE}\n"
+        "Comment=启动 gwc2027 独立桌面控制面板\n"
         f"Exec={exec_cmd}\n"
         f"Path={repo_root}\n"
-        "Icon=utilities-terminal\n"
-        "Terminal=true\n"
+        f"Icon={WINDOW_ICON}\n"
+        "Terminal=false\n"
+        f"StartupWMClass={WM_CLASS}\n"
         "Categories=Utility;\n"
     )
+
+
+def install_desktop_shortcut(repo_root: Path) -> list[Path]:
+    """在当前用户桌面与应用菜单生成双击启动快捷方式。"""
+    content = render_desktop_entry(repo_root)
     created: list[Path] = []
     targets = [Path.home() / ".local" / "share" / "applications" / "gwc2027-panel.desktop"]
     for desktop_name in ("桌面", "Desktop"):
@@ -1453,10 +1468,7 @@ def install_desktop_shortcut(repo_root: Path, port: int) -> list[Path]:
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="gwc2027 零依赖 Web 启动控制面板")
-    parser.add_argument("--host", default="0.0.0.0", help="监听地址（默认 0.0.0.0，仅本机请用 127.0.0.1）")
-    parser.add_argument("--port", type=int, default=8080, help="监听端口（默认 8080）")
-    parser.add_argument("--no-browser", action="store_true", help="启动时不自动打开本机浏览器")
+    parser = argparse.ArgumentParser(description="gwc2027 独立桌面启动控制面板（Gtk3 + WebKit2）")
     parser.add_argument(
         "--install-desktop",
         action="store_true",
@@ -1465,57 +1477,158 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _load_gtk_webkit():
+    """核验图形会话与系统 GTK3/WebKit2 依赖，缺失时显式报错并给出安装或 CLI 替代指引。"""
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        raise RuntimeError(
+            "未检测到图形桌面环境（DISPLAY / WAYLAND_DISPLAY 均为空），无法打开独立控制面板窗口。\n"
+            "若通过纯 SSH 操作，请直接使用命令行启动：\n"
+            "  RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ros2 launch bringup robot.launch.py"
+        )
+    # 规避 NVIDIA 混合显卡 X11 下 WebKitGTK DMA-BUF 合成白屏问题（纯表单与日志界面无需硬件合成）
+    os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+    try:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("WebKit2", "4.0")
+        from gi.repository import GLib, Gtk, WebKit2
+    except (ImportError, ValueError) as exc:
+        raise RuntimeError(
+            f"缺少独立桌面窗口所需的系统 GTK3 / WebKit2 依赖（{exc}）。\n"
+            f"请先执行以下命令安装系统包（不改动 Python numpy 版本）：\n"
+            f"  sudo apt-get update && sudo apt-get install -y {APT_GUI_PACKAGES}"
+        ) from exc
+    return GLib, Gtk, WebKit2
+
+
+def run_desktop_app(repo_root: Path, *, app_id: str = APP_ID) -> int:
+    """拉起单实例 Gtk3 + WebKit2 独立控制面板，内部仅监听 127.0.0.1 随机临时端口。"""
+    GLib, Gtk, WebKit2 = _load_gtk_webkit()
+    GLib.set_prgname(WM_CLASS)
+    GLib.set_application_name(WINDOW_TITLE)
+
+    app = Gtk.Application(application_id=app_id)
+    runtime: dict = {"manager": None, "server": None, "window": None, "cleaned": False}
+
+    def _cleanup() -> None:
+        if runtime["cleaned"]:
+            return
+        runtime["cleaned"] = True
+        manager = runtime["manager"]
+        server = runtime["server"]
+        if manager is not None:
+            manager.stop_all()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+
+    def _on_unix_signal() -> bool:
+        win = runtime["window"]
+        if win is not None:
+            win.hide()
+        app.quit()
+        return GLib.SOURCE_REMOVE
+
+    def _on_startup(_app) -> None:
+        manager = ServiceManager(repo_root)
+        server = PanelHTTPServer(("127.0.0.1", 0), manager)
+        threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.25},
+            name="panel_loopback_http",
+            daemon=True,
+        ).start()
+        runtime["manager"] = manager
+        runtime["server"] = server
+        for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            if sig is not None:
+                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, _on_unix_signal)
+
+    def _on_delete_event(window, _event) -> bool:
+        manager: ServiceManager | None = runtime["manager"]
+        running = manager.running_service_labels() if manager is not None else []
+        if running:
+            dialog = Gtk.MessageDialog(
+                transient_for=window,
+                modal=True,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.NONE,
+                text="仍有受控服务正在运行",
+            )
+            dialog.format_secondary_text(
+                f"当前运行中：{'、'.join(running)}。\n"
+                "关闭控制面板将按安全顺序自动停止上述全部进程，确认退出？"
+            )
+            dialog.add_button("取消", Gtk.ResponseType.CANCEL)
+            stop_btn = dialog.add_button("停止并退出", Gtk.ResponseType.OK)
+            stop_btn.get_style_context().add_class("destructive-action")
+            response = dialog.run()
+            dialog.destroy()
+            if response != Gtk.ResponseType.OK:
+                return True
+        # 先隐藏窗口再退出主循环，避免 stop_all 等待 ROS/录包落盘期间触发桌面“未响应”提示
+        window.hide()
+        return False
+
+    def _on_activate(_app) -> None:
+        existing = runtime["window"]
+        if existing is not None:
+            existing.present()
+            return
+
+        # 启用 GTK 深色主题，确保 WebKit2 原生下拉弹出菜单与确认框与深色面板一致
+        gtk_settings = Gtk.Settings.get_default()
+        if gtk_settings is not None:
+            gtk_settings.set_property("gtk-application-prefer-dark-theme", True)
+
+        server: PanelHTTPServer = runtime["server"]
+        local_url = f"http://127.0.0.1:{server.server_address[1]}/"
+
+        window = Gtk.ApplicationWindow(application=app, title=WINDOW_TITLE)
+        window.set_default_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+        window.set_icon_name(WINDOW_ICON)
+        window.connect("delete-event", _on_delete_event)
+
+        webview = WebKit2.WebView()
+        settings = webview.get_settings()
+        if hasattr(settings, "set_hardware_acceleration_policy"):
+            settings.set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
+        webview.load_uri(local_url)
+        window.add(webview)
+        window.show_all()
+        window.present()
+        runtime["window"] = window
+
+    def _on_shutdown(_app) -> None:
+        _cleanup()
+
+    app.connect("startup", _on_startup)
+    app.connect("activate", _on_activate)
+    app.connect("shutdown", _on_shutdown)
+
+    try:
+        return int(app.run([]))
+    finally:
+        _cleanup()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     repo_root = locate_repo_root()
 
     if args.install_desktop:
-        paths = install_desktop_shortcut(repo_root, args.port)
+        paths = install_desktop_shortcut(repo_root)
         for p in paths:
             print(f"[完成] 已创建快捷方式：{p}")
         print("[提示] 若桌面图标显示“未信任”，右键点击该图标选择“允许启动”即可双击打开。")
         return 0
 
-    manager = ServiceManager(repo_root)
     try:
-        server = PanelHTTPServer((args.host, args.port), manager)
-    except OSError as exc:
-        print(f"[错误] 监听 {args.host}:{args.port} 失败（端口可能被占用）：{exc}", file=sys.stderr)
+        return run_desktop_app(repo_root)
+    except RuntimeError as exc:
+        print(f"[错误] {exc}", file=sys.stderr)
         return 1
-
-    actual_port = server.server_address[1]
-    local_url = f"http://127.0.0.1:{actual_port}"
-    print("=" * 60)
-    print(f"gwc2027 Web 控制面板已启动 | 仓库：{repo_root}")
-    print(f"  本机访问：{local_url}")
-    if args.host in ("0.0.0.0", "::"):
-        for lan_url in detect_lan_urls(actual_port):
-            print(f"  局域网访问：{lan_url}")
-    print("  按 Ctrl+C 关闭面板并自动安全停止全部受控进程")
-    print("=" * 60)
-
-    stopping = threading.Event()
-
-    def _shutdown_handler(signum, _frame) -> None:
-        if stopping.is_set():
-            return
-        stopping.set()
-        print(f"\n[面板] 收到信号 {signum}，正在安全停止全部受控进程...")
-        threading.Thread(target=server.shutdown, daemon=True).start()
-
-    signal.signal(signal.SIGINT, _shutdown_handler)
-    signal.signal(signal.SIGTERM, _shutdown_handler)
-
-    if not args.no_browser and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        threading.Timer(0.6, lambda: webbrowser.open(local_url)).start()
-
-    try:
-        server.serve_forever(poll_interval=0.3)
-    finally:
-        manager.stop_all()
-        server.server_close()
-        print("[面板] 全部进程已安全停止，面板退出。")
-    return 0
 
 
 if __name__ == "__main__":

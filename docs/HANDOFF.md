@@ -328,3 +328,310 @@
      - `pytest scripts/test_panel.py`（5/5）与全库测试（28/28）全通过（覆盖场地过滤、注释无损回写、非法输入/注入标签拒收与 Nav2/键盘互斥）；
      - 实测拉起 `scripts/panel.py` 并经 HTTP API 完成全链路演练：`GET /` 200 OK → 启动 `stack`（`mode=nav`）后自动 `wait_ready` **0.45 s PASS** → `teleop` 启动被 **HTTP 409** 拦截 → 实时流式拉取 220 行日志 → `record` 启停完整落盘 `metadata.yaml` 与 `bag_info.txt` → `stop_all` 与面板 `SIGINT` 退出码 `0`、残留 ROS 进程 `0` 个；
      - `python3 scripts/panel.py --install-desktop` 已生成用户桌面与菜单快捷方式（零硬编码路径入库）。
+
+
+---
+
+## 2026-12-07 — 适配 STM32 v2 解耦固件：双轮舵轮上位机解算与找零、IMU v2 替换及轮速 EKF 融合
+
+1. **【改动原因与背景】**
+   STM32 主控固件升级至 v2 TLV 协议（源码核查自 `ethctl.zip` 与独立台架工具 `scripts/udp_motor_web.py`），固件侧彻底解耦，移除片上舵轮运动学与找零逻辑，并新增 200 Hz `0x81` 电机/开关回传（端口 `55153`）与 `0x82 / TLV 0x1101` IMU 上报（端口 `55155`）。原有上位机驱动仍停留在单向 v1 106 字节协议与旧 `IMU5:5600`，且因旧固件无编码器回传未启用轮速融合。经两轮 `/grill-with-docs` 确认方案后，彻底替换为 v2 协议，并将双轮对角舵轮解算、堵转找零、轮速推算与 `robot_localization` EKF 融合落地到本体运行栈（详见 `docs/adr/0007-stm32-v2-host-swerve-and-wheel-ekf.md`）。
+
+2. **【深层机理】**
+   - **严格对齐 STM32 v2 线协议（零旧协议兼容壳）**：
+     - `chassis_protocol.py` 实现 114 字节 v2 命令帧（`0x4355`、`version=2`、`seq` 严格递增、强制携带 `TLV 0x0001`、80 字节 `TLV 0x0002` 尾槽全零校验及 CRC16-Modbus，帧头校验先于 CRC 与固件 `ethctl_runtime.c` 一致）与 `0x81` 反馈帧（`TLV 0x0101` M0601C、`TLV 0x0102` AK60、`TLV 0x0104` 输入电平 PE4/PC3、`TLV 0x0105` 运行态与急停标志）解码；
+     - `imu_protocol.py` 彻底替换旧 `IMU5`，解码 `0x82 / TLV 0x1101`（26 字节 `<IQ3h3hBB`，16-bit 标度 `0.016 deg/s` / `0.2 mg`）并节流跳过 `0x1102` 串口原始块，严格保留 `ptp_locked` 门禁不静默回退；`scripts/run_ptp.sh` 为 `ptp4l` 补齐 `--masterOnly 1` 匹配 STM32 从时钟同步。
+   - **上位机双轮对角舵轮控制、非阻塞找零与安全互锁**：
+     - `swerve_kinematics.py` 封装双轮对角舵轮逆解（最近角劣弧翻转 + 大偏角降速 + 低速防抖，与台架网页实测几何一致）、解析最小二乘正解与 RK2 中点积分推算 `/wheel_odom`，以及非阻塞堵转**航向找零**状态机（先 BL 后 FR，带超时与状态回落）；
+     - `chassis_node.py` 以 50 Hz 发帧并每周期非阻塞抽干 200 Hz `0x81` 接收缓冲防积压；离线 AK60 按周期自动发送 `CMD 18` 探测触发固件保活；默认 `require_homing: true`、`auto_home_on_start: false`，未找零时禁止向 AK60 发送 `CMD 13/14` 且轮速归零（杜绝未找零瞬间猛甩），已找零且未使能时自动补发 `CMD 13`；暴露 `/chassis/home_swerve`、`/chassis/emergency_stop`（独占单槽 `CMD 60`）、`/chassis/emergency_reset`（独占单槽 `CMD 61`）三项 `std_srvs/Trigger` 服务，发布 `/wheel_odom` 与 `/chassis/state` JSON，同时原样保留 `/actuator_cmd` 薄通道与 `0.3 s` 超时急停。
+   - **W2 轮速里程计 EKF 融合（`src/third_party/` 零改动）**：
+     - `fast_LIMO`（`fast_limo_nav.yaml` / `fast_limo_mapping.yaml`）关闭自身 TF 发布（`frames.tf_pub: false`），`/fast_limo/body` 重映射至 `/localization/lio_body`；
+     - 新增轻量桥接节点 `src/localization/scripts/lio_odom_bridge.py`，显式丢弃 `fast_LIMO` 校准前全零协方差帧，修正其硬编码 `frame_id="map"` 与空 `child_frame_id` 为 `odom -> base_link`，并写入良态对角协方差后输出 `/localization/lio_odom`；
+     - `localization.launch.py` 拉起 `robot_localization/ekf_node`（配置 `src/localization/config/ekf_params.yaml`，`two_d_mode: true`），融合 LIO 绝对位姿 `(x, y, yaw)` 与 `/wheel_odom` 车体速度 `(vx, vy, vyaw)`，将 `odometry/filtered` 重映射为唯一 `/odom` 并唯一发布 `odom -> base_link` TF。
+
+3. **【防范的故障类型】**
+   - 防范上位机发帧缺少 `TLV 0x0001`、尾槽非零或未严格递增 `seq` 被固件 `ParseCommandFrame` 静默丢包；
+   - 防范 200 Hz 回传在 50 Hz 主循环下仅 `recv` 一帧导致内核 UDP 缓冲积压滞后 1 秒以上；
+   - 防范未完成航向找零时向 AK60 发送 `CMD 13/14 (heading=0)` 引发舵轮猛甩撞击机械限位；
+   - 防范将 `CMD 61` 解除急停与其他槽位混发或带非零速度导致固件拒收解锁；
+   - 防范 `fast_LIMO` 校准前零协方差与 `frame_id="map"` 污染 EKF 状态矩阵，以及双节点并发发布 `odom -> base_link` TF 冲突。
+
+4. **【影响范围与验证结论】**
+   - 新增与修改文件：`src/config/robot.yaml`、`scripts/{run_ptp.sh,setup_env.sh}`、`src/driver_control/{package.xml,driver_control/{chassis_protocol,swerve_kinematics,chassis_node,imu_protocol,imu_node}.py,test/{test_chassis_protocol,test_imu_protocol,test_swerve_kinematics}.py}`、`src/localization/{package.xml,CMakeLists.txt,scripts/lio_odom_bridge.py,config/{ekf_params,fast_limo_nav,fast_limo_mapping}.yaml,launch/localization.launch.py,test/test_lio_odom_bridge.py}`、`src/robot_control/tests/test_robot_control.py`、`docs/adr/{0005-localization-fast-limo-and-relocalization.md,0007-stm32-v2-host-swerve-and-wheel-ekf.md}`、`GLOSSARY.md`、`docs/ARCHITECTURE.md`、`README.md`、`docs/HANDOFF.md`。
+   - 验证结论：
+     - 宿主机已安装 `ros-humble-robot-localization`（`3.5.5`）并定向升级 `ros-humble-diagnostic-updater`（`4.0.6 -> 4.0.7`，解决上游包未声明版本下限导致 `ekf_node` 缺 `libdiagnostic_updater.so` 退出码 127 的问题，已同步沉淀至 `scripts/setup_env.sh` 幂等检查）；`rosdep check` 全绿、`bash scripts/setup_env.sh` 二次幂等通过；
+     - `colcon build --symlink-install` 全工作区 9/9 包全绿，零 `src/third_party/` 修改；
+     - 全库 `pytest` **42/42 通过**（覆盖 v2 命令/回传/IMU 协议、舵轮逆/正解/积分/找零、桥接与 EKF YAML、总控 5 轴 v2 编码、面板、视觉与就绪门控）；7 个新增/改写 Python 文件 `ament_flake8 --linelength 110` 0 告警；`bash -n scripts/run_ptp.sh` 与 `bash -n scripts/setup_env.sh` 通过；
+     - 本地 UDP v2 协议与节点回环实测通过：与 `scripts/udp_motor_web.py` 帧字节完全一致且互解，自动 `CMD 18` 探测 AK60、200 Hz 抽干接收、未找零安全锁零、`home_swerve` 先 BL 后 FR 堵转完成、前进 `0.30 m/s` 时 `/wheel_odom` 正解 `vx=0.301 m/s`、`/actuator_cmd` 槽位合并、`0.3 s` 超时自动零速、独占单槽 `CMD 60/61` 急停与解锁、`stm32_imu_node` v2 PTP 门禁与 `0x1102` 忽略全部通过；
+     - 实跑全栈 `ros2 launch bringup robot.launch.py mode:=nav ptp:=false lidar:=false vision:=false` 实测通过：`wait_ready` 0.45 s 通过，`/odom` 唯一发布者为 `ekf_filter_node`，`/fast_limo` 参数 `frames.tf_pub=False`，5 帧校准前零协方差 LIO 消息被 `lio_odom_bridge` 拦截，注入校准后 LIO 位姿 + `/wheel_odom`（`vx=0.30 m/s`）后 `ekf_filter_node` 稳定输出融合 `/odom`（`pos=(1.122, 0.250), vx=0.303`）与 `TF(map -> odom -> base_link)`（`1.722, 0.500, 0.000`），`wait_ready --require-base-tf` 0.10 s 通过，`SIGINT` 退场退出码 `0` 且零残留进程。
+   - **留待实车补测**：
+     - 确认宿主机有线网卡 IP 配置为 `192.168.101.102` 以接收 STM32 v2 IMU 单播；
+     - 实车首测前须架空底盘验证 `yRpm=-vy`、`rpm=-res.rpm` 转向/轮速极性与 AK60 找零限位方向，并按实车运行录包微调 `ekf_params.yaml` 协方差。
+
+
+## 2026-12-09 — 沉淀通用插件包开发与接入准则（`docs/PLUGIN_GUIDE.md`）及 ADR-0008 / 术语 / 架构同步
+
+1. **【改动原因与背景】**
+   自 ADR-0004 将仿真定为解耦插件后，项目已出现首个真实独立外部工具（顶置视觉外部真值 `overhead_gt`），后续还规划演进仿真插件及潜在的上层编排工具。此前仓库缺少统一的插件包开发规范，仅靠口头约定容易在 DDS 中间件、端口分配、QoS、TF 所有权、录包带宽与 `colcon` 扫描边界上踩坑。经两轮 `/grill-with-docs` 访谈与审批，制定面向人类开发者与 AI Agent 双栖可执行的插件包开发准则，并保持 `gwc2027` 本体零代码改动、不引入宿主侧插件管理器。
+
+2. **【深层机理】**
+   - **架构决策（`docs/adr/0008-plugin-package-architecture.md`）与术语定名（`GLOSSARY.md`）**：统一权威术语 **`插件包`**；确立“增删零侵入、独立启停、单向依赖、默认外置（严禁入 `src/`）”的硬性边界，并记录为何舍弃 `panel.py` 托管管理、`src/` 内混放与 ROS `pluginlib` 进程内加载。
+   - **源码实测共享契约（`docs/PLUGIN_GUIDE.md`）**：逐项核验 `gwc2027` 当前源码并汇总成权威契约表——强制默认 `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`、保护宿主机 `numpy 1.x`、宿主机/车载路由器端口避让（插件 HTTP 推荐 `8090–8199`）与唯一 `ptp4l` Grandmaster、全部 ROS 2 话题/Action/Service 与关键 `RELIABLE` QoS（`/imu`、`/camera/image_raw`）、REP-105 TF 单一所有权、`GWC_CONFIG_DIR` 只读配置定位、配合 `record_run.sh -a` 的按需调试图门控与信号优雅退场。
+   - **三类典型场景实战指南**：提炼 `overhead_gt` 6 项可复用标杆实践并诚实标注其 `start.sh` 尚未默认导出 `RMW_IMPLEMENTATION` 的待对齐项；为未来仿真插件给出“轻量运动学/里程计级（`localization:=false`）”与“全栈传感器级（`XYZIRT` `sensor_type: 2` + `RELIABLE /imu` + `/wheel_odom`）”双档接入、1x 实时墙钟默认策略及 `stm32_chassis_node` 名称校验规避方案；为尚未立项定型的上层编排类插件（如潜在图形化主逻辑程序）沉淀“直接执行型”与“流程导出型”合规边界及运行时互斥/急停红线。
+
+3. **【防范的故障类型】**
+   - 防范插件未设 `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp` 导致与本体 CycloneDDS 跨实现发现不稳定或丢包；
+   - 防范仿真插件以 `BEST_EFFORT` 发布 `/imu` 或缺少 `XYZIRT` 字段导致 `fast_LIMO` 静默拒收，以及因 `stm32_chassis_node` 节点名校验或 `use_sim_time` 固定 `False` 卡死联调；
+   - 防范旁路插件向 `/tf` 发布核心边污染 REP-105 TF 树，或无门控发布重型调试图撑爆 `record_run.sh` MCAP 录包；
+   - 防范将 ROS 插件误放 `src/` 或无 `COLCON_IGNORE` 放根目录导致 `rosdep` 与 `colcon build` 依赖污染。
+
+4. **【影响范围与验证结论】**
+   - 新增与修改文件：`docs/PLUGIN_GUIDE.md`（新建）、`docs/adr/0008-plugin-package-architecture.md`（新建）、`GLOSSARY.md`、`docs/ARCHITECTURE.md`、`AGENTS.md`、`README.md`、`docs/HANDOFF.md`（均零业务源码修改，未触碰 `src/`、`scripts/`、`.gitignore` 与 `overhead_gt` 仓库）。
+   - 验证结论：
+     - `colcon list --names-only` 仍为本体 9 个包；
+     - 全库 `pytest` **42/42 通过**（1.19 s），本体零回归；
+     - 自动化校验确认全部新增/修改文档内相对链接 100% 有效、零 `/home/<user>/...` 绝对路径硬编码、且 `overhead_gt` 仓库未被修改。
+
+
+---
+
+## 2026-12-11 — 对齐最新 F407 ethctl v0.4.9 固件：AK60 5 字节精简反馈、绝对编码器软限位翻转与柔顺回正修复
+
+1. **【改动原因与背景】**
+   实车最新 F407 固件快照 `F407_最新源码_20261211.zip`（`v0.4.9 · 2026-12-11`，随附 BIN 编译选项 `ETHCTL_CART_STEERING_HOME=OFF`）相对早期 `v0.4.5` 引入了四项影响实车安全的关键硬件事实与协议增量：① 实车 CAN2 上的 AK60 实际返回 **5 字节精简帧**（`StdId=0, DLC=5`，仅含位置与速度，无电流/温度，固件通过新增 `TLV 0x1014` 的 `compact_feedback_mask` 上报，且固件侧已禁止对该类电机做碰限位堵转找零）；② 实车双舵轮 AK60 已按绝对编码器手工标定朝前零位与物理机械限位（FR 朝前 `41658` / 安全软限位 `[33924, 48969]`，BL 朝前 `42129` / 安全软限位 `[34718, 49743]`，原默认 `32768` 与无软限位逆解在靠近 `±180°` 时会直接撞击限位，且发 `CMD 17` 会破坏标定零点）；③ `0x81` 反馈新增 `TLV 0x1014`（AK60 CAN2 统计与精简掩码）、`TLV 0x1015`（M0601C 总线统计与未映射 ID）、`TLV 0x1016`（UART3 错误细分）及 `TLV 0x100A` 的 `flags & 0x02`（板端找零忙标志）。须据此修复 `driver_control` 与唯一运行配置。
+
+2. **【深层机理】**
+   - **协议解码对齐 v0.4.9（`chassis_protocol.py`）**：新增 `TLV 0x1014`（40 B `<7IBB8sBx`）、`TLV 0x1015`（24 B `<5IBBBx`）、`TLV 0x1016`（16 B `<4I`）长度校验与关键字段解析，并从 `TLV 0x100A` 提取 `firmware_homing_busy`（`ACTION_FLAG_HOMING_BUSY=0x02`）；当 `compact_feedback_mask` 对应位为 1 时，将 `Ak60Telemetry.compact_feedback=True` 且 `current_raw=None` / `temperature=None`，杜绝将缺省 0 误作有效电流。
+   - **软限位等价翻转与真实物理误差门控（`swerve_kinematics.py`、`robot.yaml`）**：在 `src/config/robot.yaml` 写入实车标定 `fr_zero_raw/fr_min_raw/fr_max_raw` 与 `bl_zero_raw/bl_min_raw/bl_max_raw`；新增 `select_steering_target()` 对齐 `udp_motor_web_test.py:swPositionTarget`，对 `{pos, pos+8192, pos-8192}` 过滤至 `[min_raw, max_raw]` 并择距实测最近候选（同步反转轮速），确保任意 360° 航向永不触碰物理限位；到位误差改为直接以真实物理编码器差值计算（不跨机械限位 `wrap_angle`）；若实测编码器越出物理安全行程（`[min_raw - 260, max_raw + 260]`），立即锁零 `M0601` 且停止发送 `CMD 13/14`。
+   - **绝对编码器柔顺回正与安全互锁（`swerve_kinematics.py`、`chassis_node.py`）**：默认 `homing_mode: calibrated_align`，`/chassis/home_swerve` 先核验双轴在线、无故障且在安全行程内，使能 `CMD 13` 后按固件 `motor_business.c` 同款阶梯限步位置律（`CMD 14`，中段 `560/步, kp=240`、末端 `120/步, kp=140` + `1.0 s` 卡滞保护）柔顺回正至标定朝前位，**全程不发 `CMD 17`**；`stall_current` 模式遇到 5 字节精简反馈立即拒绝/中止；若固件开启板端回零（`firmware_homing_busy=True`），`chassis_node` 暂停下发动作槽仅发零速保活避免抢控；`/chassis/state` 增报 `firmware_homing_busy`、`homing_mode`、`ak60_compact_ids`、`steering_in_range` 与 `m0601_unmapped_id`。
+
+3. **【防范的故障类型】**
+   - 防范 5 字节精简反馈 AK60 因 `current_raw` 恒为 0 导致堵转找零持续顶死机械限位直至超时损机；
+   - 防范 `CMD 17` 误覆写实车已标定的 `41658 / 42129` 绝对编码器零点，以及旧默认 `32768` 导致发车瞬间大角度甩轮；
+   - 防范靠近 `±180°` 航向指令未做软限位半圈翻转而撞击物理限位，或编码器跳变越界时继续发送 `CMD 14` 引发飞轮；
+   - 防范固件侧开启 `ETHCTL_CART_STEERING_HOME=ON` 时上位机与板端回零任务并发抢控。
+
+4. **【影响范围与验证结论】**
+   - 修改文件：`src/config/robot.yaml`、`src/driver_control/driver_control/{chassis_protocol,swerve_kinematics,chassis_node}.py`、`src/driver_control/test/{test_chassis_protocol,test_swerve_kinematics}.py`、`docs/adr/0007-stm32-v2-host-swerve-and-wheel-ekf.md`、`GLOSSARY.md`、`docs/ARCHITECTURE.md`、`README.md`、`docs/HANDOFF.md`（`imu_protocol.py`/`imu_node.py` 经 diff 确认上游固件零变更，未改动；`src/third_party/` 零改动）。
+   - 验证结论：
+     - `colcon build --symlink-install --parallel-workers 7` 9/9 包全绿（1.41 s）；
+     - 5 个改动 Python 文件 `ament_flake8 --linelength 110` 0 告警；全库 `pytest` **48/48 通过**（1.21 s）；
+     - 本地 UDP v0.4.9 实时回环验证通过：与新固件包内 `udp_motor_web_test.py` 帧字节 100% 一致且 `0x1014`~`0x1016` 互解通过，验证 `firmware_homing_busy` 让权门控、5B 精简反馈识别、`calibrated_align` 无 `CMD 17` 柔顺回正、行驶软限位约束 + `/wheel_odom`（`vx=0.301 m/s`）及编码器越界锁零保护，退场零残留进程。
+   - **留待实车复核**：若实车使用 1/2 号车不同底盘或重装舵轮联轴器，须先复核并更新 `robot.yaml` 中 `fr/bl` 的 `zero_raw/min_raw/max_raw`；实车架空首测仍须确认驱动轮正反转极性与 EKF 协方差。
+
+
+---
+
+## 2026-12-12 — 实车直连排障修复：2 号车实测零位校准、免手动回正直驱、启动航向同步与 `panel.py` `SIGHUP` 防僵尸
+
+1. **【改动原因与背景】**
+   实车通过网线直连 STM32（`192.168.101.188`，实装固件 `0.4.9+20261210`）进行键盘遥控测试时出现无法驱动。经现场日志、进程与原始 `0x81` 帧逐层溯源，定位到四项实车根因：① 首轮测试中 `robot.yaml` 默认 `require_homing: true`，`stm32_chassis_node` 已收到 `/cmd_vel` 但按门控拦截（尚未调用 `/chassis/home_swerve`）；② 实车 2 号车板端上电回正后实测朝前刻度为 `BL=33933`、`FR=33262`（较 `20261211` 源码常量 `42129 / 41658` 偏移约半圈 `8192`），落在旧软限位 `[34718, 49743]` / `[33924, 48969]` 之外，若直接启用会被越界保护锁零；③ 此前关闭运行 `panel.py` 的终端窗口触发 `SIGHUP`，因 `scripts/panel.py` 仅捕获 `SIGINT`/`SIGTERM`，导致残留 2 组孤儿 `robot.launch.py` 同时绑定 UDP `55151` 争抢板端反馈；④ 底盘重启断链重连时，宿主机 `enp8s0` 因 `flir-gwc-lan` 优先级（100）高于 `配置 1`（0）自动回落至 `192.168.1.105`（已按用户意愿仅恢复当前连接到 `192.168.101.102`，不改动网卡优先级）。
+
+2. **【深层机理】**
+   - **实车标定零位与软限位同步（`robot.yaml`、`swerve_kinematics.py`）**：以 2 号车板端回正后的实测朝前位 `FR=33262`、`BL=33933` 为零位基准，保持物理机械行程与 200 刻度安全余量（FR `[25528, 40573]`、BL `[26522, 41547]`，行程均 > 15000 刻度覆盖全 360° 半圈翻转）；按用户确认将 `require_homing` 设为 `false`，实现底层栈启动后即可直接键盘遥控（保留 `/chassis/home_swerve` 随时手动回正与 `firmware_homing_busy` / `ESTOP` / 越界安全门控）。
+   - **免手动回正启动航向记忆同步（`chassis_node.py`）**：新增 `_headings_initialized` 状态锚点，节点启动或退出 `ESTOP` / `firmware_homing_busy` 后，在首次进入常规闭环前先用实测 AK60 编码器角初始化 `_solver` 内部航向记忆，确保车轮即使停在非零角度，零速上电时也原地柔顺保持而不突然甩回 `0°`。
+   - **面板 `SIGHUP` 优雅收尾（`scripts/panel.py`）**：将 `signal.SIGHUP` 接入 `_shutdown_handler`，确保直接点击关闭终端窗口时同样触发 `manager.stop_all()` 清理受控 ROS 进程组，杜绝多实例争抢 UDP `55151`。
+
+3. **【防范的故障类型】**
+   - 防范 2 号车实测零位与旧配置相差半圈导致越界锁死或启动强转 180° 撞击机械限位；
+   - 防范 `require_homing: false` 下车轮停在偏角处时零速启动瞬间甩轮；
+   - 防范直接关闭 `panel.py` 终端窗口遗留孤儿 `robot.launch.py` 与双 `chassis_node` 并发争抢 STM32 端口；
+   - 保持 `ESTOP`、`firmware_homing_busy`、越界锁零及 `0.3 s` 断联急停四道防线完整不削弱。
+
+4. **【影响范围与验证结论】**
+   - 修改文件：`src/config/robot.yaml`、`src/driver_control/driver_control/{swerve_kinematics,chassis_node}.py`、`src/driver_control/test/test_swerve_kinematics.py`、`scripts/panel.py`、`docs/adr/0007-stm32-v2-host-swerve-and-wheel-ekf.md`、`README.md`、`docs/HANDOFF.md`。
+   - 验证结论：
+     - 已清理现场 2 组僵尸 `robot.launch.py` 进程并切回 `enp8s0 = 192.168.101.102/24`（`ping 192.168.101.188` `0.2 ms` 0 丢包）；
+     - `colcon build --symlink-install --parallel-workers 7` 9/9 包通过（1.58 s）；`ament_flake8 --linelength 110` 0 告警；全库 `pytest` **49/49 通过**（1.26 s，含零速偏角原位保持回归测试）；
+     - 实车 `192.168.101.188` 零速在线联测通过：`stm32_chassis_node` 零告警上线，实测 `/chassis/state` 为 `feedback_fresh: true`、`system_state: "ACTIVE"`、`swerve_online: true`、`steering_in_range: true`、`homed: true`、`ak60_online_ids: [2, 3]`（`compact_ids: [2, 3]`）、`m0601_online_ids: [2, 3]`、`fault: "NONE/NONE"`，`/wheel_odom` 稳定输出（24 帧，`vx=0.0000, vy=0.0000`），测试节点退出零残留。
+   - **留待现场实测**：由用户通过 `panel.py`（关闭 `navigation`）启动底层栈与键盘遥控，在架空状态下逐向实测前进/后退/横移/旋转极性与软限位表现；如后续需定位融合，再排查 `ptp4l` 未锁定 STM32（`ptp_locked=0`）原因。
+
+
+---
+
+## 2026-12-12 — 修复实车重启节点后 AK60 `armed=True, online=False` 永久探测死锁
+
+1. **【改动原因与背景】**
+   实车校准零位并设 `require_homing: false` 后，通过 `panel.py` 重新启动底层栈与键盘遥控，发现键盘仍无法控车。现场抓包与 `/chassis/state` 显示 `m0601_online_ids: [2, 3]` 正常但 `ak60_online_ids: []`（`swerve_online: false`）；直接读取单片机原始 `TLV 0x1012` 证实两台 AK60 处于 `online=False, armed=True, hz=0` 的死锁态。
+
+2. **【深层机理】**
+   - 溯源固件 `App/Src/motor_business.c:453-455, 501, 519` 定位完整死锁环路：上一轮 `stm32_chassis_node` 发送 `CMD 14` 使能 AK60（置 `motion_armed=1` 且清零板端 `cart_hold`），退出时仅停转 `M0601C` 而未发 `CMD 16` 退 MIT 模式；500 ms 后板端手动刹车结束但 `motion_armed` 仍为 `1`，固件既跳过 300 ms 空闲保活（要求 `motion_armed==0`）又忽略上位机周期下发的 `CMD 18` 探测（同样要求 `motion_armed==0`）；MIT 模式 AK60 无 CAN2 下行帧便不回包，导致 `online_mask` 超时归零且永远无法被 `CMD 18` 唤醒。
+   - **双保险根因修复**：
+     - 在 `swerve_kinematics.py` 新增纯函数 `build_ak60_wakeup_slots()`：对 `online=False` 且 `armed=True` 的离线轴发送零力矩 `CMD 13`（`ACTION_AK60_ENABLE`，MIT 进模式帧 `{FF..FC}`）立即触发 CAN2 回包破除死锁，对未使能离线轴仍发安全非励磁 `CMD 18`；
+     - 在 `chassis_node.py:close()` 退出保护帧中同步补发双轴 `CMD 16`（`ACTION_AK60_DISABLE`），将固件 `motion_armed` 干净复位为 `0` 以恢复固件 300 ms 空闲保活；同时在 `/chassis/state` 增报 `ak60_armed_ids` 便于现场一眼定位同类问题。
+
+3. **【防范的故障类型】**
+   - 防范不重启 STM32 直接启停或崩溃重启 `robot.launch.py` 后，AK60 残留 `motion_armed=1` 陷入“上位机等在线、固件拒探测”的永久死锁；
+   - 防范上位机发 `CMD 14` 唤醒离线轴可能带来的未知位置突变（`CMD 13` 为纯零力矩进入模式帧，无位置/速度目标）。
+
+4. **【影响范围与验证结论】**
+   - 修改文件：`src/driver_control/driver_control/{chassis_protocol,swerve_kinematics,chassis_node}.py`、`src/driver_control/test/test_swerve_kinematics.py`、`docs/HANDOFF.md`。
+   - 验证结论：
+     - `colcon build --symlink-install --packages-select driver_control` 通过，`ament_flake8 --linelength 110` 0 告警，全库 `pytest` **50/50 通过**（新增 4 场景唤醒死锁回归测试）；
+     - 实车 `192.168.101.188` **不重启单片机**直接在 `AK60 #2/#3: online=False, armed=True` 死锁态下通过 `panel.py` 启动底层栈，1 秒内自动恢复为 `ak60_online_ids: [2, 3]`、`ak60_armed_ids: [2, 3]`、`swerve_online: true`、`steering_in_range: true`、`homed: true`，且 `/cmd_vel` 已与打开中的 `teleop_twist_keyboard` 正常连通。
+
+
+---
+
+## 2026-12-12 — 新增 `chassis.swerve.drive_direction` 驱动极性单源配置并修复 2 号车前后左右全反向
+
+1. **【改动原因与背景】**
+   实车键盘遥控打通后，用户现场实测反馈“前后左右刚好是反的”。对照实测零位与固件标定源码定位根因：2 号车板端回正后的朝前刻度为 `BL=33933`、`FR=33262`，相对 `20261211` 固件参考零位 `42129 / 41658` 旋转了约半圈（`8196 / 8396 ≈ 8192 = 180°`）。舵轮整组绕竖直转向轴旋转 180° 后，AK60 转向极性不变（刻度增大仍为顺时针），但 M0601C 轮毂电机滚动极性翻转 180°；原有代码中硬编码 `cmd_rpm = -eff_speed`（对应 `42129/41658` 朝向），导致 `vx`（前后）、`vy`（左右平移）与 `wz`（左右旋转）同时反向。
+
+2. **【深层机理】**
+   - 在唯一配置 `src/config/robot.yaml` 的 `chassis.swerve` 下新增无量纲整数参数 `drive_direction`（仅允许 `1` 或 `-1`，2 号车实测设为 `1`），由 `chassis_node.py:_load_swerve_config()` 显式校验并传入 `SwerveConfig`；
+   - `swerve_kinematics.py` 的逆运动学下发（`build_control_slots`：`drive_direction * eff_speed`）与正运动学轮速里程计反解（`solve_forward_kinematics`：`drive_direction * fb_speed`）共乘同一极性因子，保证 `/wheel_odom` 与下发指令始终互为精确逆且不破坏 1 号/2 号车差异化标定能力。
+
+3. **【防范的故障类型】**
+   - 防范 1/2 号车舵轮标定零位相差半圈或轮毂装反时，必须改代码硬编码正负号导致正/逆运动学极性脱节（污染 `/wheel_odom` 与 EKF 融合）；
+   - 防范非法极性配置值（如 `0`、`2` 或布尔值）静默通过导致驱动轮锁零或超速。
+
+4. **【影响范围与验证结论】**
+   - 修改文件：`src/config/robot.yaml`、`src/driver_control/driver_control/{swerve_kinematics,chassis_node}.py`、`src/driver_control/test/test_swerve_kinematics.py`、`docs/HANDOFF.md`。
+   - 验证结论：
+     - `colcon build --symlink-install --packages-select driver_control` 通过（0.61 s）；`ament_flake8 --linelength 110` 0 告警；全库 8 文件 `pytest` **59/59 通过**（1.22 s，新增 `drive_direction ∈ {1, -1}` 正逆运动学双向闭环、下发极性与非法值拦截测试）；
+     - 已通过 `panel.py` 热重启实车底层栈，`stm32_chassis_node` 启动日志确认 `drive_direction=1`，`/chassis/state` 实测 `swerve_online: true`、`ak60_online_ids: [2, 3]`、`steering_in_range: true`、`homed: true`、`fault: "NONE/NONE"`，`/cmd_vel` 已直连已打开的 `teleop_twist_keyboard`；待用户架空复测前后（`i/,`）、左右平移（`Shift+J/L`）与左右转向（`j/l`）。
+
+
+---
+
+## 2026-12-12 — 修复 `scripts/panel.py` 终端关闭 `SIGHUP` 信号处理器自死锁导致 `8080` 端口被僵死进程占满
+
+1. **【改动原因与背景】**
+   用户关闭此前打开的控制面板终端窗口后再次双击启动控制面板失败。现场排查发现旧 `panel.py`（PID `21615`）脱离终端变为 `?` 孤儿进程并永久卡死在 `futex_wait_queue`（仅剩主线程、忽略后续 `SIGTERM`），但仍占着 TCP `0.0.0.0:8080`（监听套接字未关闭），导致新面板启动时因 `Address already in use` 立即退出。
+
+2. **【深层机理】**
+   - 根因在原 `_shutdown_handler()` 违背异步信号安全约束：在信号处理器内部直接执行 `stopping.set()`、`print(...)` 与 `threading.Thread(target=server.shutdown, daemon=True).start()`；当关闭终端触发 `SIGHUP` 且主线程正处理浏览器高频 `/api/state` 轮询（`ThreadingMixIn.process_request()` 持有 `_active_limbo_lock` 或 PTY 已失效触发 `EIO`）时，信号处理器引发非重入锁自死锁或因 `EIO` 提前中断而锁死 `stopping` 标志，致使 `server.server_close()` 永不执行、端口永不释放。
+   - **修复方案**：
+     - 将 `_shutdown_handler` 改为纯标志赋值（`received_signal[0] = signum`，零锁、零 I/O、零启线程），主循环改用 `server.timeout = 0.25` + `while received_signal[0] == 0: server.handle_request()`；
+     - `PanelHTTPServer` 显式设 `block_on_close = False`，防止客户端长连接线程阻塞停机；
+     - 停机日志改走 `_safe_print()`，在 PTY 关闭抛出 `OSError(EIO)` 时将 `sys.stdout` 切至 `os.devnull`，确保 `finally` 完整执行 `manager.stop_all()` 与 `server.server_close()` 且退出码为 `0`（不触发 CPython 退出刷缓冲 `120`）。
+
+3. **【防范的故障类型】**
+   - 防范点击关闭终端窗口（`SIGHUP`）时 `panel.py` 自死锁占死 `8080` 端口、导致桌面快捷方式无法再次启动；
+   - 防范 `SIGTERM`/`SIGINT` 因信号处理器已置位但未退出而被永久忽略，以及客户端慢连接阻塞 `server_close()`。
+
+4. **【影响范围与验证结论】**
+   - 修改文件：`scripts/panel.py`、`scripts/test_panel.py`、`docs/HANDOFF.md`。
+   - 验证结论：
+     - 已清理僵死进程 PID `21615`，确认 TCP `8080` 端口空闲且无残留 ROS/遥控进程；
+     - `ament_flake8 --linelength 110 scripts/test_panel.py` 0 告警，`python3 -m py_compile scripts/panel.py` 通过；
+     - 全库 8 文件 `pytest` **60/60 通过**（新增真实 PTY 控制终端 + 50 Hz `/api/state` 并发轮询下关闭 PTY 主端触发 `SIGHUP` 回归测试，连续 5 轮均在 `0.33 s` 内以退出码 `0` 退出并立即释放端口）。
+
+
+---
+
+## 2026-12-13 — 将 `scripts/panel.py` 改造为独立桌面窗口（`Gtk3 + WebKit2`），移除网页端与 `8080` 对外端口暴露
+
+1. **【改动原因与背景】**
+   用户在桌面端使用 `scripts/panel.py` 时，原浏览器标签页形态与 `overhead_gt` 等外部插件网页以及常规浏览网页混在同一 Firefox 窗口中，切换不便。经设计确认：仅改造 `gwc2027` 本体控制面板（不改动 `scripts/udp_motor_web.py` 与外部插件包），以 Ubuntu 22.04 原生系统库 `Gtk3 + WebKit2` 封装为独立桌面应用窗口，彻底移除对外网页/局域网访问与无图形 Web 降级模式。
+
+2. **【深层机理】**
+   - **独立原生窗口 + 零外部端口（`scripts/panel.py`）**：基于 `Gtk.Application(application_id="org.gwc2027.panel")` 与 `WebKit2.WebView` 直接渲染原有前端界面，底层仅在主实例 `startup` 时监听进程内 `127.0.0.1:0` 随机临时回环口，彻底删除 `--host`、`--port`、`--no-browser`、`webbrowser` 与 `detect_lan_urls()`，不再占用对外 `8080` 端口；设置 `WEBKIT_DISABLE_DMABUF_RENDERER=1` 与 `HardwareAccelerationPolicy.NEVER` 规避 Intel/NVIDIA 混合显卡 X11 合成白屏。
+   - **单实例防重开与安全关窗**：二次双击桌面快捷方式由 `Gtk.Application` 自动置顶聚焦已有窗口而不重复启动；关闭窗口（`delete-event`）时通过 `ServiceManager.running_service_labels()` 检查运行中服务，若有运行服务先弹原生确认框防误关，确认后先隐藏窗口（避免等待 ROS/录包落盘时触发 GNOME“未响应”提示）再由 `shutdown` 钩子执行 `manager.stop_all()` 与回环服务清理；`SIGINT`/`SIGTERM`/`SIGHUP` 经 `GLib.unix_signal_add` 异步安全接入主循环退出。
+   - **无终端桌面快捷方式与显式依赖登记**：`render_desktop_entry()` / `install_desktop_shortcut()` 改为 `Terminal=false`、`Icon=applications-engineering`、`StartupWMClass=gwc2027-panel`；将 3 个系统 apt 包（`python3-gi`、`gir1.2-gtk-3.0`、`gir1.2-webkit2-4.0`，零 pip、不碰 `numpy 1.x`）登记至 `scripts/setup_env.sh` 与 `README.md`，无 `DISPLAY` 或缺库时显式报错非零退出并打印安装/SSH 命令行指引。
+
+3. **【防范的故障类型】**
+   - 防范本体控制面板与浏览器标签页/插件网页混叠导致误切或误关标签页；
+   - 防范误点窗口关闭按钮无提示直接停掉正在运行的底盘/导航/录包进程，以及重复双击桌面图标启动多实例争抢 ROS/STM32 资源；
+   - 防范对外监听 `0.0.0.0:8080` 造成局域网误操作或端口冲突，以及 NVIDIA X11 下 WebKit2 DMA-BUF 白屏。
+
+4. **【影响范围与验证结论】**
+   - 修改文件：`scripts/panel.py`、`scripts/test_panel.py`、`scripts/setup_env.sh`、`README.md`、`docs/PLUGIN_GUIDE.md`、`docs/HANDOFF.md`；已重新执行 `python3 scripts/panel.py --install-desktop` 更新用户桌面与菜单快捷方式。
+   - 验证结论：
+     - `bash -n scripts/setup_env.sh`、`python3 -m py_compile scripts/panel.py`、`ament_flake8 --linelength 110 scripts/test_panel.py` 全部通过 0 告警；
+     - 全库 8 文件 `pytest` **62/62 通过**（2.55 s，覆盖 `running_service_labels`、`.desktop` 无终端与 `StartupWMClass` 生成、无 `DISPLAY` 显式报错、真机 `Gtk3 + WebKit2` 启动不占 `8080` 且 `SIGTERM` 退出码 `0`）；
+     - 真机双实例实测验证：首实例仅监听 `127.0.0.1:<随机端口>`（零 `0.0.0.0`、零 `:8080`）、二次启动 `0.08 s` 返回 `0` 置顶聚焦且首实例持续存活、`SIGTERM` 退出码 `0` 且 `stderr` 为空。
+
+
+---
+
+## 2026-12-13 — 适配单片机新固件 PTP 时间同步与稳定 200 Hz IMU 输出，清理搭建期协作规则
+
+1. **【改动原因与背景】**
+   单片机底层固件完成时间同步（PTP）打通并稳定输出 200 Hz IMU 数据，同时项目已结束初期“手动搭建教学”阶段。源码自查与宿主机实测发现三处工程缺口：① `scripts/run_ptp.sh` 的 `network_interface: auto` 仅统计全部物理有线网卡数量，在本机存在板载 `enp8s0`（DOWN，支持 `TX_SOFTWARE`）与 USB 网卡 `enx00242788029e`（UP，内核 `ETHTOOL_GET_TS_INFO` 实测缺少 `TX_SOFTWARE`）双有线口时直接报错或选中不支持 PTP 时间戳的 USB 网卡导致 `ptp4l` 崩溃；且 `src/config/robot.yaml` 中 `ptp.enabled` 仍为 `false`；② `stm32_imu_node` 在 200 Hz 下存在浅队列偏小（`depth=10` 仅缓冲 50 ms）、每帧调用 `rclpy.spin_once` 增加循环抖动、缺少时间戳单调性防倒退拦截（上游 `fast_LIMO` `Localizer.cpp:721` 不拦截 `dt < 0`）以及缺少实测频率与 `sequence` 丢帧统计；③ `AGENTS.md` 仍保留搭建期“手动构建与教学协作边界”节，阻碍日常迭代编辑。
+
+2. **【深层机理】**
+   - **PTP 网卡能力与链路联合探测（`scripts/run_ptp.sh`、`src/config/robot.yaml`）**：在 `run_ptp.sh` 中用 Python 标准库 `fcntl.ioctl(SIOCETHTOOL, ETHTOOL_GET_TS_INFO)` 核验网卡 `SOF_TIMESTAMPING_{TX,RX}_{SOFTWARE,HARDWARE}` 能力，结合 `operstate=up` 优先选中唯一支持目标 PTP 模式且已连通的有线网卡；若选中或显式配置的网卡不支持所选模式（如缺少 `TX_SOFTWARE` 的 USB 网卡），立即输出可操作中文诊断并退出（避免 bash `mapfile` 空数组继续报错）；`robot.yaml` 将 `ptp.enabled` 默认置为 `true`。
+   - **200 Hz IMU 边界守卫与低抖动收发（`imu_protocol.py`、`imu_node.py`）**：在零 ROS 依赖的 `imu_protocol.py` 中新增 `ImuStreamGuard`，在发布边界强制要求 `stamp_epoch` 严格递增（拒绝重复或倒退时间戳防止 `dt <= 0` 进入 `fast_LIMO`），并基于 uint32 半空间差值统计 `sequence` 丢帧（跨 32 位回绕准确计数且防止 MCU 重启序号归零误算）；`imu_node.py` 将浅队列深度提升至 `IMU_QOS_DEPTH=50`（200 Hz 下提供 250 ms 抖动余量）、将 `rclpy.spin_once` 节流至 `ROS_SPIN_INTERVAL=0.05`（20 Hz）降低主循环抖动，并在周期 PTP 日志中一并输出 `rate(Hz)`、`drop` 与 `non_mono` 指标。
+   - **架构最小化与规则精简（`AGENTS.md`、`docs/ARCHITECTURE.md`）**：按 `/grill-with-docs` 确认保持 `ekf_filter_node` 两路融合（不重复接入 `/imu` 防双计）与 `lio_odom_bridge` 原样零改动；删除 `AGENTS.md` 搭建期「手动构建与教学协作边界」节，保留架构红线与配置/排错铁律。
+
+3. **【防范的故障类型】**
+   - 防范宿主机同时插着板载网卡与 USB 网卡时 `network_interface: auto` 误拒或误选不支持 `TX_SOFTWARE` 的 USB 网卡导致 `ptp4l` 启动失败；
+   - 防范 UDP 乱序/重复包携带非正 `dt` 注入上游 `fast_LIMO` iKFoM 导致滤波状态发散；
+   - 防范 200 Hz IMU 在录包或 GC 短暂卡顿时因 `depth=10`（50 ms）丢帧及无丢帧/频率可观测性；
+   - 防范 MCU 重启重置 `sample_seq` 时丢帧计数器溢出误报。
+
+4. **【影响范围与验证结论】**
+   - 修改文件：`AGENTS.md`、`scripts/run_ptp.sh`、`src/config/robot.yaml`、`src/driver_control/driver_control/{imu_protocol,imu_node}.py`、`src/driver_control/test/test_imu_protocol.py`、`docs/ARCHITECTURE.md`、`docs/HANDOFF.md`。
+   - 验证结论：
+     - `bash -n scripts/run_ptp.sh` 通过；本机实测准确识别 `物理有线=['enp8s0', 'enx00242788029e']`、`UP=['enx00242788029e']`、`支持 software PTP=['enp8s0']` 并给出明确中文排错提示且非零退出；
+     - `colcon build --symlink-install --packages-select driver_control` 通过（0.69 s）；3 个改动 Python 文件 `ament_flake8 --linelength 110` 0 告警；
+     - 全库 8 文件 `pytest` **64/64 通过**（2.71 s，新增单调时间戳拦截、序列号丢帧、uint32 回绕与 MCU 重启重置回归测试）；
+     - 200 Hz UDP 本地实跑 `stm32_imu_node` 回环验证通过：准确拦截注入的倒退时间戳告警（`non_mono=1`）、精准检出跳号（`drop=1`）并输出实时频率与 PTP 统计，`SIGINT` 退出码 `0` 零残留。
+   - **留待上车实测**：实车需将网线接至支持 `TX_SOFTWARE` 的板载网口（如 `enp8s0`，避开当前无 `TX_SOFTWARE` 的 USB 网卡 `enx00242788029e`），首次联车抓包核对 STM32 IMU 与 RSBP 雷达是否存在 TAI/UTC 37 秒差值，并录包标定 `robot.urdf.xacro` 外参与 `fast_limo_*.yaml` 噪声协方差。
+
+
+---
+
+## 2026-12-13 — 烧录修复版 F407 PTP 固件实测锁定 200 Hz IMU，并落地双舵轮余弦缩放、反向抵消与二阶离散化控制升级
+
+1. **【改动原因与背景】**
+   实车连接 `enp8s0` 验收 `0.4.9+20261213` 固件时发现标准 `ptp4l` 组播 `224.0.1.129` 经路由器无法锁定 STM32，且单播测试因 `TimestampAll=DISABLE` 导致 `t2=0` 收敛至 `2 × host_time`。按固件双板开发规范在 `/home/cst/F407_ethctl_v0.4.9_20261213_imu200_source/App/Src/ptp_slave.c` 完成最小修复并 OTA 刷板实测通过；同时将双对角舵轮三项进阶控制技巧（余弦速度缩放、原地近等距反向旋转抵消搓胎、SE(2) 二阶离散化补偿）与 Epson M-G354 实测对角协方差落地至 `driver_control`。
+
+2. **【深层机理】**
+   - **固件 PTP 组播与全帧 RX 硬件打戳（外置源码 `App/Src/ptp_slave.c`）**：开启 MAC 组播放行（F407 `ETH_MACFFR_PAM` / H750 `ETH_MACPFR_PM`）并每 5 s 在未锁定时主动刷新 `224.0.1.129` IGMP 入组，避免路由器 IGMP 监听丢弃 PTP 组播；开启 `config.TimestampAll = ENABLE` 并在 `ptp_slave_capture_rx_frame` 拒收 `(0, 0)` 未打戳帧，确保组播/单播 Sync 均获真实硬件 `t2`。
+   - **双对角舵轮进阶控制（`swerve_kinematics.py`、`chassis_node.py`、`robot.yaml`）**：
+     - 新增 `discretize_velocity()` 执行 SE(2) 闭式二阶离散化（`chassis_node` 按 `tx_interval` 传入），抑制边平移边自旋画弧畸变；
+     - 在 `build_control_slots()` 内保留有界软限位半圈翻转，新增联合双轮择优 `_select_steering_pair()`：总行程最短优先，在 `±90°` 等近等距转向（`<= 200` 刻度容差）时优先选择反向旋转以抵消整车搓胎扭矩；
+     - 在航向截止门限（`heading_tolerance: 0.61` ≈ `35°`）内对双轮统一乘以 `min(cos(err_fr), cos(err_bl))` 余弦缩放，保持双轮速度比例不变的同时消除转舵滞后侧滑，超门限仍严格锁零。
+   - **G354 IMU 实测对角协方差（`imu_node.py`）**：按静置 200 Hz 实测噪声（陀螺 `std ≈ 0.00045 rad/s`、加计 `std ≈ 0.0033 m/s²`）填入保守正定对角协方差（`1e-5` / `1e-3`），消除 `sensor_msgs/Imu` 零协方差隐患。
+
+3. **【防范的故障类型】**
+   - 防范路由器 IGMP 监听老化导致 `ptp4l` 组播 Sync 无法触达 STM32，以及未打戳帧注入 `t2=0` 引发 `ptp_epoch` 漂移至 `2 × host_time`；
+   - 防范双舵轮转舵滞后时硬发满速引发侧滑偏轨、原地 ±90° 同向转舵搓胎拧歪车身及边平移边自旋的离散周期画弧偏移；
+   - 防范 `/imu` 协方差全零影响下游滤波消费。
+
+4. **【影响范围与验证结论】**
+   - 修改文件（`gwc2027` 本体）：`src/driver_control/driver_control/{swerve_kinematics,chassis_node,imu_node}.py`、`src/driver_control/test/test_swerve_kinematics.py`、`src/config/robot.yaml`、`docs/HANDOFF.md`（外置固件源码：`/home/cst/F407_ethctl_v0.4.9_20261213_imu200_source/App/Src/ptp_slave.c`）。
+   - 验证结论：
+     - 外置固件基线复现原 SHA-256 一致，修改后 0 警告编译（RAM +0 B，FLASH +112 B）并 UDP OTA 成功刷入 `192.168.101.188`（`CRC32=0xE7DEBA14`）；
+     - 实车 `enp8s0` + `ptp4l -S` 组播联测一次通关：`ptp4l` 进 MASTER 后 `0.4 s` 即锁定 STM32，连续 1201 帧 `/imu` 实测 **`rate=200.00 Hz`、`drop=0`、`non_mono=0`、`timing=drdy_capture`、`imu_dt=5.000 ± 0.001 ms`（`std=0.000 ms`）、`host_now - imu_ptp = 1.98 ms (std=0.39 ms)`**，确认零 37 s 偏移；
+     - `colcon build --symlink-install --packages-select driver_control` 通过（0.61 s）；4 文件 `ament_flake8 --linelength 110` 0 告警；全库 8 文件 `pytest` **65/65 通过**（2.59 s，含余弦缩放、反向抵消与 SE(2) 二阶补偿回归测试）。
+
+
+---
+
+## 2026-12-14 — 打通 USB 千兆网卡 `ptpd` 授时、刷入无自动复位固件并完成基于外部真值系统（`overhead_gt`）的双舵轮运动学标定与 L2 解算优化
+
+1. **【改动原因与背景】**
+   进入顶置外部真值系统（`overhead_gt`，FLIR 相机 25 Hz 需约 630 Mbps）与 STM32 经路由器同网段联调阶段，遇到三项实车刚需：① 板载网口仅协商百兆而 USB 千兆网卡 `enx00242788029e`（`RTL8153 / r8152` 驱动，实测 `1000 Mbps`）缺少内核 `SOF_TIMESTAMPING_TX_SOFTWARE`，导致 `ptp4l -S` 拒跑；② 新烧录固件 `F407_ethctl_v0.4.9_20261214_视觉试验台_无自动复位.bin`（`129,660 B`, `CRC32=0x4222D416`）移除板端开机复位，需由上位机接管启动柔顺复位至视觉测得的最优直行舵机朝向；③ 此前落地的双舵轮运动学参数仍为标称初值，首轮外部真值与 200 Hz IMU 联合基线测验暴露出四项核心误差：IMU `gyro_scale: 0.016` 导致 360° 旋转积分出 `726°`（偏大 `2.016×`）、前后直行偏航 `-5.6°/+6.5°`（横偏 `3.3~4.1 cm`）、有效轮径偏小约 `4.1%`、常规驱动大角度换向一步满力矩下发导致 `BL` 过冲触及软限位保护以及 `±90°` 线束回弹产生 `15~28 counts` 稳态垂头。
+
+2. **【深层机理】**
+   - **USB 千兆网卡 `ptpd` 托管（`scripts/setup_env.sh`、`scripts/run_ptp.sh`）**：`ptpd 2.3.1` 在源码中硬检查 `geteuid()==0` 无法仅靠 `setcap` 运行；`setup_env.sh` 幂等安装 Ubuntu 官方 `apt` 包 `ptpd`、受控 systemd 模板 `gwc2027-ptpd@.service`（`masteronly`、UDPv4 组播 `224.0.1.129`、E2E、`log_sync_interval=-3`、`utc_offset=0`）与仅限 `restart/stop` 该模板的最小 sudoers（修复热缓存漏写判定）；`run_ptp.sh` 按 `ETHTOOL_GET_TS_INFO` 自动路由：支持 `TX_SOFTWARE` 优先 `ptp4l`，缺失时由普通用户进程托管 `gwc2027-ptpd@<iface>.service` 并在 `SIGINT`/`SIGTERM` 时零孤儿回收。
+   - **L2 运动学解算与遥测增强（`swerve_kinematics.py`、`chassis_node.py`）**：
+     - 在 `SwerveInverseSolver.build_control_slots()` 新增常规驱动单周期位置限步超前约束（`STEER_MAX_STEP=900`），避免 `90°~175°` 换向大阶跃在较高 `kp` 下过冲撞出软限位，同时保持到位门控按最终目标评估；
+     - 新增小范围抗饱和舵角积分偏置（仅在进入目标 `±400 counts` 内启用、`STEER_TRIM_GAIN=0.15`、硬限幅 `±120 counts`、换向自动清零），彻底消除穿轴线束回弹与静摩擦造成的 MIT 稳态垂头；
+     - 在 `/chassis/state` JSON 增补 `fr/bl` 实测与指令舵角刻度及驱动轮转速 8 项轻量遥测（向后 100% 兼容）。
+   - **L1 外部真值闭环标定与主机接管复位（`robot.yaml`、`AGENTS.md`、`ADR-0007`、`ARCHITECTURE.md`）**：
+     - 经 5 轮 PTP 锁相自动测验（第 4/5 轮采用 `-0.45 → +0.50 m` 对称穿越中心 `0.95 m` 四向直线 + `±360°` 原地正反转 + 阶跃系统辨识，其中第 5 轮人工理线消除网线拖曳，两轮独立拟合一致性达 FR `1 count` / BL `2 counts` / 轮径 `0.08 mm`），最终定稿回写唯一配置：`fr_zero_raw=33196`、`bl_zero_raw=34000`、`wheel_diameter=0.0791`、`wheelbase_x=0.3365`、`track_y=0.2448`、`kp=150`、`kd=600`、`heading_tolerance=0.21`（约 `12°`）、`imu.gyro_scale=0.00794`；
+     - 开启 `auto_home_on_start: true` 与 `require_homing: true` 由上位机接管无自动复位固件的开机柔顺回正；同步在 `AGENTS.md`、`robot.yaml` 与 `test_panel.py` 明确登记当前测试车无固定车号。
+
+3. **【防范的故障类型】**
+   - 防范 USB 千兆网卡无法启动 `ptp4l` 迫使回退百兆网口导致 FLIR 顶置相机降频丢帧，以及 `ptpd` 直接 `sudo` 启动遗留 root 孤儿进程；
+   - 防范 `imu.gyro_scale` 2 倍标度错误在后续 FAST-LIMO 联调中导致航向积分直接发散；
+   - 防范无自动复位固件启动后车轮停在随机偏角直接驱动，以及常规驱动大角度换向一步满力矩过冲撞击无滑环硬止挡；
+   - 防范穿轴线束大转角回弹在横移时引入差模静差导致轨迹持续弯弧。
+
+4. **【影响范围与验证结论】**
+   - 修改文件：`AGENTS.md`、`scripts/setup_env.sh`、`scripts/run_ptp.sh`、`scripts/test_panel.py`、`src/config/robot.yaml`、`src/driver_control/driver_control/{swerve_kinematics,chassis_node}.py`、`src/driver_control/test/test_swerve_kinematics.py`、`docs/adr/0007-stm32-v2-host-swerve-and-wheel-ekf.md`、`docs/ARCHITECTURE.md`、`docs/HANDOFF.md`。
+   - 实车联测结论（总耗时 ~23 min，零故障）：
+     - **OTA 与双端 PTP**：`v0.4.9+20261214` 刷板校验通过（`CRC32=0x4222D416`）；USB 千兆网卡 `ptpd` 同步锁定 FLIR 相机（`25.0 Hz, ptp_status=Slave`）与 STM32 200 Hz `/imu`（`host_now - imu_ptp = 1.30 ± 0.087 ms`, `drop=0`, `non_mono=0`, 零 37 s 偏移）；
+     - **冷启动自动复位**：重启 `stm32_chassis_node` 后 `1.2 s` 完成 `calibrated_align`，实测 `fr_pos_raw=33203/33203`、`bl_pos_raw=33987/33987`（**0 刻度误差**）；
+     - **前后精度对比（第 4 轮 `0.95 m` 终验 vs 第 0 轮 `0.65 m` 基线）**：
+       - 前进 `0.30 m/s`：横偏 `4.06 cm → 0.63 cm`，航向漂移 `-5.60° → +0.05°`，曲率 `-0.146 → -0.0005 rad/m`；
+       - 后退 `0.30 m/s`：横偏 `2.83 cm → 0.38 cm`，航向漂移 `+6.47° → +1.25°`，`gt/odom` 误差 `-0.7%`；
+       - 四组 `±360°` 原地转向（`0.6 / 1.2 rad/s`）：`odom/gt` 从 `1.027~1.101` 收敛至 **`0.9970~1.0032`（< 0.35%）**，旋转中心漂移 **`0.94~1.02 cm`**；
+       - 低速 `0.05 m/s`：横偏 `0.26 cm`，航向漂移 `+0.37°`；系统辨识前向阶跃 `tau ≈ 300~315 ms`、`T63 ≈ 774~908 ms`（主要来自 M0601C 内部 ~26 RPM/s 加速斜坡）；复合边平移边自旋零过冲、零越界通过。
+     - **固件侧留待协同修复项**：实测发现外部编译的 `v0.4.9+20261214` 固件未合入 2026-12-13 的 5 s IGMP 定时刷新补丁，在路由器 IGMP 监听老化（开机约 250 s）后 STM32 PTP 会脱锁（FLIR 相机不受影响）；建议在下一版固件补回 5 s IGMP 入组刷新后再做 `gyro_scale=0.00794` 复核与 FAST-LIMO 联调。
+   - 离线验证门禁：`bash -n`、`colcon build --symlink-install --parallel-workers 7`（9/9 包）、改动 Python 文件 `ament_flake8 --linelength 110` 0 告警、全库 8 文件 `pytest` **67/67 通过**，退场零残留进程。

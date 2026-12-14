@@ -28,8 +28,13 @@ REQUIRED_APT_PACKAGES=(
   "ros-humble-rosbag2-storage-mcap"
   "ros-humble-rmw-cyclonedds-cpp"
   "linuxptp"
+  "ptpd"
   "python3-colcon-common-extensions"
   "python3-rosdep"
+  # 独立桌面控制面板（scripts/panel.py）所需系统 GTK3 + WebKit2 依赖（零 pip 安装，不碰 numpy）
+  "python3-gi"
+  "gir1.2-gtk-3.0"
+  "gir1.2-webkit2-4.0"
 )
 
 print_usage() {
@@ -185,40 +190,108 @@ install_workspace_rosdeps() {
     --ignore-src \
     --rosdistro humble \
     -y
+
+  # 旧版 Humble 宿主机上的 ros-humble-diagnostic-updater(4.0.6) 为纯头文件包，
+  # 与新版 ros-humble-robot-localization(3.5.5+) 动态链接的 libdiagnostic_updater.so 不兼容，按需定向升级
+  if [[ -x /opt/ros/humble/lib/robot_localization/ekf_node ]] \
+     && ldd /opt/ros/humble/lib/robot_localization/ekf_node 2>/dev/null | grep -q 'libdiagnostic_updater\.so => not found'; then
+    log_info "检测到 ekf_node 缺少 libdiagnostic_updater.so，正在升级 ros-humble-diagnostic-updater..."
+    sudo apt-get install -y --only-upgrade ros-humble-diagnostic-updater
+  fi
+
   log_info "工作区 rosdep 依赖检查与安装通过。"
 }
 
 configure_ptp_capabilities() {
   log_stage "PTP 最小权限免密托管配置"
 
-  local ptp_bin="/usr/sbin/ptp4l"
+  local ptp4l_bin="/usr/sbin/ptp4l"
+  local ptpd_bin="/usr/sbin/ptpd"
   local legacy_sudoers="/etc/sudoers.d/gwc2027-ptp4l"
+  local ptpd_unit="/etc/systemd/system/gwc2027-ptpd@.service"
+  local ptpd_sudoers="/etc/sudoers.d/gwc2027-ptpd"
   local required_caps="cap_net_bind_service,cap_net_raw,cap_net_admin,cap_sys_time+ep"
   local current_caps
 
-  if [[ ! -x "${ptp_bin}" ]]; then
-    log_error "未找到可执行文件 ${ptp_bin}，请确认 linuxptp 已正确安装。"
+  if [[ ! -x "${ptp4l_bin}" ]]; then
+    log_error "未找到可执行文件 ${ptp4l_bin}，请确认 linuxptp 已正确安装。"
+    exit 1
+  fi
+  if [[ ! -x "${ptpd_bin}" ]]; then
+    log_error "未找到可执行文件 ${ptpd_bin}，请确认 ptpd 已正确安装。"
     exit 1
   fi
 
-  # 采用 Linux file capabilities 而非 sudo 提权运行：
-  # 使 ptp4l 以普通用户进程运行，确保 ros2 launch / Ctrl+C 关停时不会因权限不足（EPERM）遗留孤儿 root 进程
-  current_caps="$(/usr/sbin/getcap "${ptp_bin}" 2>/dev/null || true)"
+  # 1. ptp4l 采用 Linux file capabilities 免密以普通用户运行（支持内核 TX 时间戳的板载网卡）
+  current_caps="$(/usr/sbin/getcap "${ptp4l_bin}" 2>/dev/null || true)"
   if [[ "${current_caps}" == *"cap_net_bind_service"* \
      && "${current_caps}" == *"cap_net_raw"* \
      && "${current_caps}" == *"cap_net_admin"* \
-     && "${current_caps}" == *"cap_sys_time"* \
-     && ! -e "${legacy_sudoers}" ]]; then
-    log_info "已具备 ${ptp_bin} 所需最小能力权限（${current_caps}），跳过配置。"
-    return 0
+     && "${current_caps}" == *"cap_sys_time"* ]]; then
+    log_info "已具备 ${ptp4l_bin} 所需最小能力权限（${current_caps}），跳过配置。"
+  else
+    sudo /usr/sbin/setcap "${required_caps}" "${ptp4l_bin}"
+    log_info "已为 ${ptp4l_bin} 配置最小能力权限：$(/usr/sbin/getcap "${ptp4l_bin}")"
   fi
 
-  sudo /usr/sbin/setcap "${required_caps}" "${ptp_bin}"
-  # 清理早期试验的 sudoers 规则，收拢为单一最小权限机制
+  # 2. ptpd 2.3.1 在源码中硬检查 geteuid()==0，无法仅凭 setcap 运行；
+  #    安装受控 systemd 模板服务 + 仅限启停该服务的最小 sudoers，确保 run_ptp.sh（普通用户进程）
+  #    在收到 ros2 launch / Ctrl-C 信号时可可靠回收 ptpd 且零孤儿进程（服务缺 TX_SOFTWARE 的 USB 网卡）。
+  local desired_unit
+  desired_unit="$(cat <<'EOF'
+[Unit]
+Description=gwc2027 PTPv2 software Grandmaster (ptpd) on %i
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/ptpd --ptpengine:interface=%i --ptpengine:preset=masteronly --ptpengine:ip_mode=multicast --ptpengine:delay_mechanism=E2E --ptpengine:log_sync_interval=-3 --ptpengine:log_announce_interval=0 --ptpengine:utc_offset=0 --global:foreground=Y --global:ignore_lock=Y --global:use_syslog=N --global:log_status=N --clock:no_adjust=Y
+Restart=no
+KillSignal=SIGTERM
+TimeoutStopSec=3
+EOF
+)"
+  local desired_sudoers="%sudo ALL=(root) NOPASSWD: /usr/bin/systemctl restart gwc2027-ptpd@*.service, /usr/bin/systemctl stop gwc2027-ptpd@*.service"
+
+  local unit_ok="false"
+  if [[ -r "${ptpd_unit}" ]] && [[ "$(cat "${ptpd_unit}")" == "${desired_unit}" ]]; then
+    unit_ok="true"
+  fi
+  if [[ "${unit_ok}" == "false" ]]; then
+    printf '%s\n' "${desired_unit}" | sudo tee "${ptpd_unit}" >/dev/null
+    sudo chmod 0644 "${ptpd_unit}"
+    sudo systemctl daemon-reload
+    log_info "已安装/更新 USB 网卡 PTP 模板服务：${ptpd_unit}"
+  else
+    log_info "USB 网卡 PTP 模板服务已是最新：${ptpd_unit}"
+  fi
+
+  # 冷缓存下 sudo -n 放行才代表 NOPASSWD 规则真实生效；若 sudo 缓存已热，直接核对文件内容防漏写
+  local sudoers_ok="false"
+  if ! sudo -n -v >/dev/null 2>&1; then
+    if sudo -n /usr/bin/systemctl stop gwc2027-ptpd@__probe__.service >/dev/null 2>&1; then
+      sudoers_ok="true"
+    fi
+  elif sudo grep -qxF "${desired_sudoers}" "${ptpd_sudoers}" 2>/dev/null; then
+    sudoers_ok="true"
+  fi
+
+  if [[ "${sudoers_ok}" == "true" ]]; then
+    log_info "已具备 gwc2027-ptpd@.service 免密启停权限，跳过 sudoers 写入。"
+  else
+    local tmp_sudoers
+    tmp_sudoers="$(mktemp)"
+    printf '%s\n' "${desired_sudoers}" > "${tmp_sudoers}"
+    sudo /usr/sbin/visudo -cf "${tmp_sudoers}"
+    sudo install -m 0440 -o root -g root "${tmp_sudoers}" "${ptpd_sudoers}"
+    rm -f "${tmp_sudoers}"
+    log_info "已配置最小权限 sudoers：${ptpd_sudoers}"
+  fi
+
+  # 清理早期试验的 ptp4l sudoers 规则
   if [[ -e "${legacy_sudoers}" ]]; then
     sudo rm -f "${legacy_sudoers}"
   fi
-  log_info "已为 ${ptp_bin} 配置最小能力权限：$(/usr/sbin/getcap "${ptp_bin}")"
 }
 
 report_host_capabilities() {

@@ -1,8 +1,13 @@
-"""scripts/panel.py 纯逻辑、配置无损回写与 HTTP API 单元测试。"""
+"""scripts/panel.py 纯逻辑、配置无损回写、内部回环 API 与独立桌面窗口生命周期单元测试。"""
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
 import threading
 import time
 from urllib.error import HTTPError
@@ -55,7 +60,7 @@ def test_patch_robot_yaml_preserves_all_comments():
     assert parsed["vision"]["enabled"] is True
     assert parsed["localization"]["mode"] == "mapping"
     # 确认关键中文注释与总行数完全无损保留
-    assert "# 同构双车车号（1 号车或 2 号车）" in patched
+    assert "# 同构双车车号占位" in patched
     assert "# STM32 控制板 IP" in patched
     assert "# 是否在顶层 launch 启动时同步托管 ptp4l" in patched
     assert len(patched.splitlines()) == len(original.splitlines())
@@ -136,3 +141,80 @@ def test_nav_and_teleop_mutual_exclusion():
     assert manager._stack_uses_nav_unlocked() is False
     manager.services["stack"].proc = None
     manager.services["stack"].status = "stopped"
+
+
+def test_running_service_labels_and_desktop_entry():
+    manager = panel.ServiceManager(REPO_ROOT)
+    assert manager.running_service_labels() == []
+
+    class _DummyProc:
+        pid = 999998
+
+        def poll(self):
+            return None
+
+    manager.services["stack"].proc = _DummyProc()
+    manager.services["teleop"].proc = _DummyProc()
+    assert manager.running_service_labels() == ["底层运行栈", "键盘遥控"]
+    manager.services["stack"].proc = None
+    manager.services["teleop"].proc = None
+
+    entry = panel.render_desktop_entry(REPO_ROOT)
+    assert "Terminal=false\n" in entry
+    assert f"StartupWMClass={panel.WM_CLASS}\n" in entry
+    assert f"Icon={panel.WINDOW_ICON}\n" in entry
+    assert "--port" not in entry
+
+
+def test_panel_fails_explicitly_without_display():
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("DISPLAY", "WAYLAND_DISPLAY")
+    }
+    res = subprocess.run(
+        [sys.executable, str(PANEL_PATH)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert res.returncode == 1
+    assert "DISPLAY" in res.stderr
+    assert "ros2 launch" in res.stderr
+
+
+@pytest.mark.skipif(
+    not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),
+    reason="无桌面环境跳过真机 GTK3/WebKit2 窗口启动验证",
+)
+def test_desktop_app_starts_without_8080_and_exits_cleanly_on_sigterm():
+    # 使用独立 test app_id 避免干扰用户正在使用的控制面板实例
+    app_id = f"org.gwc2027.panel.test{os.getpid()}"
+    code = (
+        f"import importlib.util, pathlib, sys;"
+        f"spec = importlib.util.spec_from_file_location('p', {str(PANEL_PATH)!r});"
+        f"m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m);"
+        f"sys.exit(m.run_desktop_app(pathlib.Path({str(REPO_ROOT)!r}), app_id={app_id!r}))"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        time.sleep(1.2)
+        assert proc.poll() is None, f"窗口提前退出：{proc.stderr.read() if proc.stderr else ''}"
+        # 确认不再占用对外 8080 端口
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as check_8080:
+            check_8080.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            check_8080.bind(("127.0.0.1", 8080))
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5.0)
+        assert rc == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()

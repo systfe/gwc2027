@@ -1,10 +1,11 @@
-"""STM32 IMU5 UDP 协议与 Epson M-G354 载荷纯解码模块（零 ROS 依赖，便于单元测试）。
+"""STM32 v2 IMU UDP 协议（0x82 / TLV 0x1101）纯解码模块（零 ROS 依赖，便于单元测试）。
 
-协议边界量纲换算约定：
-  - STM32 报文内部时间戳为微秒、运行计数为毫秒；
-  - Epson M-G354 内部为 32-bit 大端定点原码；
-  - 跨越本模块边界对外一律输出 REP-103 统一标准量纲：
-    角速度为弧度/秒，线加速度为米/秒²，纪元时间戳为整数纳秒计数（防止浮点精度损失）。
+协议边界约定（严格对齐 ethctl 固件 App/Src/imu_g354.c 与 ethctl_runtime.c）：
+  - 外层为 STM32 v2 TLV 帧（magic=0x4355, version=2, type=0x82, options=0x0001, CRC16-Modbus）；
+  - 样本 TLV 0x1101（26 B 小端 <IQ3h3hBB）：sample_seq(u32), ptp_time_ns(u64),
+    gyro[3](i16, G354 32-bit 高 16 位), accel[3](i16, 高 16 位), status(u8), ptp_locked(u8)；
+  - 调试 TLV 0x1102 为串口原始字节流诊断块，解码函数返回 None 供节点跳过并限频提示；
+  - 跨越本模块边界对外统一输出 REP-103 量纲：角速度弧度/秒、线加速度米/秒²、时间整数纳秒。
 """
 
 from __future__ import annotations
@@ -13,22 +14,28 @@ from dataclasses import dataclass
 import math
 import struct
 
-IMU5_MAGIC = b"IMU5"
-IMU5_SUPPORTED_VERSION = 1
-IMU5_HEADER_STRUCT = struct.Struct("<4sHHI")
-IMU5_FRAME_STRUCT = struct.Struct("<IIQB3x36s")
+from driver_control.chassis_protocol import (
+    PROTO_TYPE_IMU,
+    pack_tlv,
+    pack_v2_frame,
+    unpack_v2_frame,
+)
 
-G354_PAYLOAD_SIZE = 36
-G354_BURST_ADDRESS = 0x80
-G354_DELIMITER = 0x0D
+TLV_IMU_G354_SAMPLE = 0x1101
+TLV_IMU_UART_RAW = 0x1102
+
+IMU_SAMPLE_STRUCT = struct.Struct("<IQ3h3hBB")
+
+IMU_STATUS_CHECKSUM = 0x01
+IMU_STATUS_DRDY_TIME = 0x02
+IMU_STATUS_PPS_TIME = 0x04
 
 STANDARD_GRAVITY = 9.80665
-RAW32_FIXED_SCALE = 65536.0
 NANOSECONDS_PER_SECOND = 1_000_000_000
-NANOSECONDS_PER_MICROSECOND = 1_000
-PTP_STATUS_UNLOCKED = 0
 ROS2_TIME_SEC_MIN = -(2**31)
 ROS2_TIME_SEC_MAX = (2**31) - 1
+UINT32_MASK = 0xFFFFFFFF
+UINT32_HALF_RANGE = 1 << 31
 
 VALID_TIMESTAMP_SOURCES = ("ptp", "host_receive")
 
@@ -37,148 +44,156 @@ class PtpNotLockedError(RuntimeError):
     """在强制 PTP 模式下收到未锁定 PTP 帧时抛出，严禁静默回退到宿主机时间。"""
 
 
-@dataclass(frozen=True)
-class ImuPacketFrame:
-    """单帧 STM32 IMU5 UDP 载荷及其时间元数据。"""
+class ImuStreamGuard:
+    """200 Hz IMU 数据流边界守卫：拦截非单调时间戳并统计 uint32 序列号丢帧。
 
-    sequence: int
-    device_uptime: float  # 单位：秒
-    ptp_epoch: int        # 自 Unix 纪元起的整数纳秒计数
-    ptp_locked: bool
-    ptp_status: int
-    payload: bytes
+    上游 FAST-LIMO 在计算 IMU 步长 dt 时不拦截 dt < 0 的乱序包；
+    在驱动发布边界严格要求 stamp_epoch 严格递增，防止乱序/重复包毒化 iKFoM 传播。
+    """
+
+    def __init__(self) -> None:
+        self._last_stamp_epoch: int | None = None
+        self._last_sequence: int | None = None
+        self._non_monotonic_drops = 0
+        self._sequence_drops = 0
+
+    @property
+    def last_stamp_epoch(self) -> int | None:
+        return self._last_stamp_epoch
+
+    @property
+    def non_monotonic_drops(self) -> int:
+        return self._non_monotonic_drops
+
+    @property
+    def sequence_drops(self) -> int:
+        return self._sequence_drops
+
+    def accept(self, sequence: int, stamp_epoch: int) -> bool:
+        """校验单调性并更新丢帧统计；返回 True 表示允许发布，False 表示应丢弃。"""
+        if self._last_stamp_epoch is not None and stamp_epoch <= self._last_stamp_epoch:
+            self._non_monotonic_drops += 1
+            return False
+
+        masked_seq = sequence & UINT32_MASK
+        if self._last_sequence is not None:
+            seq_delta = (masked_seq - self._last_sequence) & UINT32_MASK
+            # 仅在正向半空间内累加丢帧，避免 MCU 重启清零序号时误算溢出
+            if 1 < seq_delta < UINT32_HALF_RANGE:
+                self._sequence_drops += seq_delta - 1
+
+        self._last_stamp_epoch = stamp_epoch
+        self._last_sequence = masked_seq
+        return True
 
 
 @dataclass(frozen=True)
 class DecodedImuSample:
-    """解码后的单次 IMU 采样（全 REP-103 标准量纲）。"""
+    """解码后的单次 STM32 v2 G354 IMU 采样（全 REP-103 标准量纲）。"""
 
-    nd_flags: int
-    ea_flags: int
-    temperature_raw: int
+    sequence: int
+    ptp_epoch: int                                   # 自 Unix 纪元起的整数纳秒计数
+    ptp_locked: bool
+    status: int
+    timing_mode: str                                 # pps_counter | drdy_capture | packet_fallback
     angular_velocity: tuple[float, float, float]     # 单位：弧度/秒
     linear_acceleration: tuple[float, float, float]  # 单位：米/秒²
-    sample_counter: int
 
 
-def _unpack_be_i32(data: bytes, offset: int) -> int:
-    return struct.unpack_from(">i", data, offset)[0]
+def _classify_timing_mode(status: int) -> str:
+    """将固件 status 掩码映射为可读时间戳来源档位（对齐 docs/g354_ptp_wiring.md）。"""
+    if status & IMU_STATUS_PPS_TIME:
+        return "pps_counter"
+    if status & IMU_STATUS_DRDY_TIME:
+        return "drdy_capture"
+    return "packet_fallback"
 
 
-def _unpack_be_u16(data: bytes, offset: int) -> int:
-    return struct.unpack_from(">H", data, offset)[0]
-
-
-def _compute_checksum_be_words(data: bytes) -> int:
-    if (len(data) % 2) != 0:
-        raise ValueError(f"校验和输入字节数必须为偶数，实际={len(data)}")
-    total = 0
-    for offset in range(0, len(data), 2):
-        total = (total + ((data[offset] << 8) | data[offset + 1])) & 0xFFFF
-    return total
-
-
-def parse_imu5_packet(packet: bytes) -> list[ImuPacketFrame]:
-    """解析 STM32 IMU5 分组 UDP 报文，按原始帧序列返回。"""
-    if len(packet) < IMU5_HEADER_STRUCT.size:
-        raise ValueError(
-            f"UDP 报文长度不足 IMU5 包头：got={len(packet)}，need>={IMU5_HEADER_STRUCT.size}"
-        )
-
-    magic, version, frame_count, _group_seq = IMU5_HEADER_STRUCT.unpack_from(packet, 0)
-    if magic != IMU5_MAGIC:
-        raise ValueError(f"报文魔数不匹配，期望 {IMU5_MAGIC!r}，实际 {magic!r}")
-    if version != IMU5_SUPPORTED_VERSION:
-        raise ValueError(f"不支持的 IMU5 协议版本：{version}")
-    if frame_count == 0:
-        raise ValueError("IMU5 报文的 frame_count 为 0")
-
-    expected_size = IMU5_HEADER_STRUCT.size + frame_count * IMU5_FRAME_STRUCT.size
-    if len(packet) < expected_size:
-        raise ValueError(
-            f"IMU5 报文截断：got={len(packet)}，frame_count={frame_count} 至少需要 {expected_size}"
-        )
-
-    frames: list[ImuPacketFrame] = []
-    for index in range(frame_count):
-        offset = IMU5_HEADER_STRUCT.size + index * IMU5_FRAME_STRUCT.size
-        sequence, raw_mono, raw_ptp_epoch, ptp_status, payload = IMU5_FRAME_STRUCT.unpack_from(
-            packet, offset
-        )
-        frames.append(
-            ImuPacketFrame(
-                sequence=sequence,
-                device_uptime=raw_mono / 1000.0,
-                ptp_epoch=raw_ptp_epoch * NANOSECONDS_PER_MICROSECOND,
-                ptp_locked=(ptp_status != PTP_STATUS_UNLOCKED),
-                ptp_status=ptp_status,
-                payload=payload,
-            )
-        )
-    return frames
-
-
-def decode_g354_burst(
-    payload: bytes,
+def decode_imu_frame(
+    packet: bytes,
     gyro_scale: float,
     accel_scale: float,
-) -> DecodedImuSample:
-    """解码 Epson M-G354 32-bit 无 GPIO burst 载荷，校验失败直接抛异常。"""
-    if len(payload) != G354_PAYLOAD_SIZE:
-        raise ValueError(f"G354 载荷长度错误：got={len(payload)}，expected={G354_PAYLOAD_SIZE}")
-    if payload[0] != G354_BURST_ADDRESS:
-        raise ValueError(f"G354 帧头字节异常：0x{payload[0]:02X}")
-    if payload[35] != G354_DELIMITER:
-        raise ValueError(f"G354 结束符校验失败：0x{payload[35]:02X}")
+) -> DecodedImuSample | None:
+    """校验并解码 STM32 v2 IMU 报文（0x82）。
 
-    expected_checksum = _unpack_be_u16(payload, 33)
-    actual_checksum = _compute_checksum_be_words(payload[1:33])
-    if actual_checksum != expected_checksum:
-        raise ValueError(
-            f"G354 校验和错误：computed=0x{actual_checksum:04X}，packet=0x{expected_checksum:04X}"
+    遇到 0x1102 串口诊断块时返回 None；校验或结构异常直接抛 ValueError。
+    """
+    _seq, _ts_ticks, _flags, _ctrl_mode, tlvs = unpack_v2_frame(
+        packet, expected_type=PROTO_TYPE_IMU
+    )
+
+    sample_raw = tlvs.get(TLV_IMU_G354_SAMPLE)
+    if sample_raw is not None:
+        if len(sample_raw) != IMU_SAMPLE_STRUCT.size:
+            raise ValueError(
+                f"TLV 0x1101 IMU 样本长度错误：got={len(sample_raw)}，"
+                f"expected={IMU_SAMPLE_STRUCT.size}"
+            )
+        sample_seq, ptp_epoch, gx, gy, gz, ax, ay, az, status, ptp_locked = (
+            IMU_SAMPLE_STRUCT.unpack(sample_raw)
+        )
+        # 固件已截取 G354 32-bit 定点高 16 位：gyro_scale=0.016 deg/s/LSB，accel_scale=0.2 mg/LSB
+        angular_velocity = (
+            math.radians(gx * gyro_scale),
+            math.radians(gy * gyro_scale),
+            math.radians(gz * gyro_scale),
+        )
+        accel_factor = accel_scale * STANDARD_GRAVITY / 1000.0
+        linear_acceleration = (
+            ax * accel_factor,
+            ay * accel_factor,
+            az * accel_factor,
+        )
+        return DecodedImuSample(
+            sequence=sample_seq,
+            ptp_epoch=ptp_epoch,
+            ptp_locked=bool(ptp_locked),
+            status=status,
+            timing_mode=_classify_timing_mode(status),
+            angular_velocity=angular_velocity,
+            linear_acceleration=linear_acceleration,
         )
 
-    nd_flags = payload[1]
-    ea_flags = payload[2]
-    temperature_raw = _unpack_be_i32(payload, 3)
+    if TLV_IMU_UART_RAW in tlvs:
+        return None
 
-    gyro_raw = (
-        _unpack_be_i32(payload, 7),
-        _unpack_be_i32(payload, 11),
-        _unpack_be_i32(payload, 15),
-    )
-    accel_raw = (
-        _unpack_be_i32(payload, 19),
-        _unpack_be_i32(payload, 23),
-        _unpack_be_i32(payload, 27),
-    )
-    sample_counter = _unpack_be_u16(payload, 31)
+    raise ValueError("STM32 v2 IMU 报文既不含 0x1101 样本也不含 0x1102 诊断载荷。")
 
-    # 在解码边界内完成向 REP-103（rad/s、m/s²）的统一换算
-    angular_velocity = (
-        math.radians(gyro_raw[0] * gyro_scale / RAW32_FIXED_SCALE),
-        math.radians(gyro_raw[1] * gyro_scale / RAW32_FIXED_SCALE),
-        math.radians(gyro_raw[2] * gyro_scale / RAW32_FIXED_SCALE),
-    )
-    accel_factor = accel_scale * STANDARD_GRAVITY / (1000.0 * RAW32_FIXED_SCALE)
-    linear_acceleration = (
-        accel_raw[0] * accel_factor,
-        accel_raw[1] * accel_factor,
-        accel_raw[2] * accel_factor,
-    )
 
-    return DecodedImuSample(
-        nd_flags=nd_flags,
-        ea_flags=ea_flags,
-        temperature_raw=temperature_raw,
-        angular_velocity=angular_velocity,
-        linear_acceleration=linear_acceleration,
-        sample_counter=sample_counter,
+def encode_imu_sample_frame(
+    *,
+    sequence: int,
+    ptp_epoch: int,
+    gyro_raw: tuple[int, int, int],
+    accel_raw: tuple[int, int, int],
+    status: int = IMU_STATUS_CHECKSUM | IMU_STATUS_PPS_TIME,
+    ptp_locked: bool = True,
+) -> bytes:
+    """构造与固件 BuildImuSampleFrame 逐字节一致的 v2 IMU 帧，供测试与回环使用。"""
+    sample_bytes = IMU_SAMPLE_STRUCT.pack(
+        sequence & 0xFFFFFFFF,
+        ptp_epoch,
+        gyro_raw[0],
+        gyro_raw[1],
+        gyro_raw[2],
+        accel_raw[0],
+        accel_raw[1],
+        accel_raw[2],
+        status & 0xFF,
+        1 if ptp_locked else 0,
+    )
+    payload = pack_tlv(TLV_IMU_G354_SAMPLE, sample_bytes)
+    return pack_v2_frame(
+        frame_type=PROTO_TYPE_IMU,
+        sequence=sequence & 0xFFFF,
+        timestamp_ticks=(ptp_epoch // 1000) & 0xFFFFFFFF,
+        payload=payload,
+        flags=1 if ptp_locked else 0,
     )
 
 
 def resolve_imu_timestamp(
-    frame: ImuPacketFrame,
+    sample: DecodedImuSample,
     receive_epoch: int,
     timestamp_source: str,
     stamp_offset: float,
@@ -194,12 +209,12 @@ def resolve_imu_timestamp(
 
     offset_ticks = round(stamp_offset * NANOSECONDS_PER_SECOND)
     if timestamp_source == "ptp":
-        if not frame.ptp_locked:
+        if not sample.ptp_locked:
             raise PtpNotLockedError(
-                f"PTP 未锁定（seq={frame.sequence}，ptp_status={frame.ptp_status}），"
+                f"PTP 未锁定（seq={sample.sequence}，status=0x{sample.status:02X}），"
                 "已拒绝静默回退至宿主机接收时间。"
             )
-        stamp_epoch = frame.ptp_epoch + offset_ticks
+        stamp_epoch = sample.ptp_epoch + offset_ticks
     else:
         stamp_epoch = receive_epoch + offset_ticks
 
@@ -210,6 +225,6 @@ def resolve_imu_timestamp(
     nanosec = stamp_epoch % NANOSECONDS_PER_SECOND
     if sec < ROS2_TIME_SEC_MIN or sec > ROS2_TIME_SEC_MAX:
         raise ValueError(
-            f"时间戳超出 ROS2 Time 表示范围：seq={frame.sequence}，sec={sec}"
+            f"时间戳超出 ROS2 Time 表示范围：seq={sample.sequence}，sec={sec}"
         )
     return int(sec), int(nanosec), int(stamp_epoch)

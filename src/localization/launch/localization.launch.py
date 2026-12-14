@@ -1,12 +1,13 @@
-"""gwc2027 定位模块启动入口（FAST-LIMO 主定位 + 显式 map->odom）。
+"""gwc2027 定位模块启动入口（FAST-LIMO + 双舵轮 /wheel_odom EKF 融合 + 显式 map->odom）。
 
 职责与单一真值源约束：
   - 支持 mode:=nav|mapping，加载对应 FAST-LIMO 配置文件；
   - 自动展开唯一机身描述 src/config/description/robot.urdf.xacro，提取 base_to_lidar 与
     base_to_imu 静态外参注入 fast_LIMO，杜绝外参在 URDF 与 YAML 间多头维护；
-  - 话题名由 src/config/robot.yaml 单源注入，/fast_limo/state 重映射为 /odom；
+  - 通过 lio_odom_bridge 规整 FAST-LIMO 坐标系与协方差，由 robot_localization/ekf_node 融合
+    /localization/lio_odom（位姿）与 /wheel_odom（车体速度）统一发布 /odom 与 odom->base_link；
   - nav 模式下显式读取 src/config/fields/<field>.yaml 的 start_pose 发布 map->odom，
-    禁止旧代码 gicp_lock_to_start_pose=True 类伪重定位旁路（见 ADR-0005）。
+    禁止旧代码 gicp_lock_to_start_pose=True 类伪重定位旁路（见 ADR-0005 / ADR-0007）。
 """
 
 from __future__ import annotations
@@ -154,8 +155,14 @@ def _build_localization_nodes(context) -> list[Node]:
     loc_cfg = robot_cfg.get("localization")
     imu_cfg = robot_cfg.get("imu")
     lidar_cfg = robot_cfg.get("lidar")
-    if not isinstance(loc_cfg, dict) or not isinstance(imu_cfg, dict) or not isinstance(lidar_cfg, dict):
-        raise ValueError("src/config/robot.yaml 必须包含 imu、lidar 与 localization 配置段。")
+    chassis_cfg = robot_cfg.get("chassis")
+    if (
+        not isinstance(loc_cfg, dict)
+        or not isinstance(imu_cfg, dict)
+        or not isinstance(lidar_cfg, dict)
+        or not isinstance(chassis_cfg, dict)
+    ):
+        raise ValueError("src/config/robot.yaml 必须包含 imu、lidar、chassis 与 localization 配置段。")
 
     requested_mode = LaunchConfiguration("mode").perform(context).strip()
     mode = requested_mode or str(loc_cfg.get("mode", "nav")).strip()
@@ -171,16 +178,22 @@ def _build_localization_nodes(context) -> list[Node]:
 
     loc_share_dir = Path(get_package_share_directory("localization"))
     params_file = loc_share_dir / "config" / f"fast_limo_{mode}.yaml"
+    ekf_params_file = loc_share_dir / "config" / "ekf_params.yaml"
     if not params_file.is_file():
         raise FileNotFoundError(f"缺少 FAST-LIMO 配置文件：{params_file}")
+    if not ekf_params_file.is_file():
+        raise FileNotFoundError(f"缺少 EKF 融合配置文件：{ekf_params_file}")
 
     odom_topic = str(loc_cfg["odom_topic"]).strip()
+    lio_odom_topic = str(loc_cfg["lio_odom_topic"]).strip()
     cloud_topic = str(loc_cfg["registered_cloud_topic"]).strip()
+    wheel_odom_topic = str(chassis_cfg["wheel_odom_topic"]).strip()
     thread_count = max(1, min(os.cpu_count() or 4, MAX_OPENMP_THREADS))
 
     fast_limo_overrides = {
         "topics.input.lidar": str(lidar_cfg["topic"]).strip(),
         "topics.input.imu": str(imu_cfg["topic"]).strip(),
+        "frames.tf_pub": False,
         "num_threads": thread_count,
         "extrinsics.imu.t": imu_t,
         "extrinsics.imu.R": imu_r,
@@ -195,9 +208,40 @@ def _build_localization_nodes(context) -> list[Node]:
         output="screen",
         parameters=[str(params_file), fast_limo_overrides],
         remappings=[
-            ("/fast_limo/state", odom_topic),
+            ("/fast_limo/state", "/localization/lio_state_raw"),
+            ("/fast_limo/body", "/localization/lio_body"),
             ("/fast_limo/pointcloud", cloud_topic),
         ],
+    )
+
+    lio_odom_bridge_node = Node(
+        package="localization",
+        executable="lio_odom_bridge",
+        name="lio_odom_bridge",
+        output="screen",
+        parameters=[
+            {
+                "input_topic": "/localization/lio_body",
+                "output_topic": lio_odom_topic,
+                "odom_frame": "odom",
+                "base_frame": "base_link",
+            }
+        ],
+    )
+
+    ekf_node = Node(
+        package="robot_localization",
+        executable="ekf_node",
+        name="ekf_filter_node",
+        output="screen",
+        parameters=[
+            str(ekf_params_file),
+            {
+                "odom0": lio_odom_topic,
+                "odom1": wheel_odom_topic,
+            },
+        ],
+        remappings=[("odometry/filtered", odom_topic)],
     )
 
     if mode == "nav":
@@ -227,7 +271,7 @@ def _build_localization_nodes(context) -> list[Node]:
         ],
     )
 
-    return [map_to_odom_node, fast_limo_node]
+    return [map_to_odom_node, fast_limo_node, lio_odom_bridge_node, ekf_node]
 
 
 def generate_launch_description() -> LaunchDescription:

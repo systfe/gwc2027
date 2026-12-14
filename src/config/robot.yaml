@@ -1,40 +1,72 @@
 # gwc2027 全库唯一运行配置（直接纳入 Git 管理，不设 .example 影子模板）
 # 内部统一量纲约定：长度单位为米，时间单位为秒，角度单位为弧度（硬件原始标度因子在对应注释中注明）。
 
-robot_id: 1              # 同构双车车号（1 号车或 2 号车）
+robot_id: 1              # 同构双车车号占位（当前测试车无固定车号，不区分 1/2 号车）
 field: cd1               # 场地配置名（对应 src/config/fields/<field>.yaml）
 network_interface: auto  # 物理有线网卡策略：auto 自动探测唯一有线口，多网卡时请显式填写网卡名（如 enp8s0）
 vision_device: auto      # 视觉推理设备策略：auto 优先 CUDA，无可用独显时回退 CPU
 chassis_cmd_timeout: 0.3 # 底盘控制指令断联急停超时（单位：秒）
 
 ptp:
-  enabled: false             # 是否在顶层 launch 启动时同步托管 ptp4l（实车插网线后设为 true）
+  enabled: true              # 是否在顶层 launch 启动时同步托管 ptp4l（实车默认启用，无 PTP 桌面测试可传 ptp:=false）
   timestamp_mode: software   # 时间戳模式：software（对应 -S）或 hardware（对应 -H）
   log_sync_interval: -3      # PTP Sync 报文对数间隔（-3 表示 2^-3 = 0.125 秒，即 8 Hz）
 
 imu:
-  bind_address: 0.0.0.0      # 监听 STM32 IMU UDP 报文的本地地址
-  port: 5600                 # STM32 IMU UDP 端口
-  topic: /imu                # 规范 IMU 话题名（RELIABLE+VOLATILE depth=10，兼容 fast_LIMO 与 BEST_EFFORT 订阅者）
+  bind_address: 0.0.0.0      # 监听 STM32 v2 IMU UDP 报文的本地地址（固件 IMU 目的地固定为 192.168.101.102）
+  port: 55155                # STM32 v2 IMU UDP 端口（frame_type=0x82, TLV 0x1101）
+  topic: /imu                # 规范 IMU 话题名（RELIABLE+VOLATILE 浅队列，兼容 fast_LIMO 与 BEST_EFFORT 订阅者）
   frame_id: imu_link         # 必须与 src/config/description/robot.urdf.xacro 中 imu_link 一致
   timestamp_source: ptp      # 时间戳来源：ptp（严格要求 PTP 锁定，未锁报错丢帧）或 host_receive（仅限无 PTP 桌面测试）
   stamp_offset: 0.0          # 附加时间戳补偿偏移（单位：秒）
-  gyro_scale: 0.016          # Epson M-G354 陀螺标度因子（单位：度/秒/LSB16）
-  accel_scale: 0.2           # Epson M-G354 加计标度因子（单位：毫克/LSB16）
-  log_interval: 1.0          # PTP 延迟统计与错误节流日志输出间隔（单位：秒）
+  gyro_scale: 0.00794        # Epson M-G354 高 16 位陀螺标度因子（单位：度/秒/LSB16，经 4 组 360° 外部真值实测校准）
+  accel_scale: 0.2           # Epson M-G354 高 16 位加计标度因子（单位：毫克/LSB16，对应 raw / 5.0）
+  log_interval: 1.0          # PTP 延迟统计、时间源档位与错误节流日志输出间隔（单位：秒）
 
 chassis:
-  bind_address: 0.0.0.0      # 发送底盘/执行器 UDP 报文的本地绑定地址
-  host_port: 55151           # 本机发送端绑定的 UDP 端口
+  bind_address: 0.0.0.0      # 发送底盘/执行器 UDP 报文与接收 0x81 反馈的本地绑定地址
+  host_port: 55151           # 本机命令发送与反馈接收端口（MCU 反馈源端口 55153 -> 本机 55151）
   mcu_address: 192.168.101.188 # STM32 控制板 IP（离线回环测试可用独立配置覆盖为 127.0.0.1）
-  mcu_port: 55152            # STM32 接收 UDP 端口
-  tx_interval: 0.01          # 固定下发周期（单位：秒，默认 100 Hz）
+  mcu_port: 55152            # STM32 命令接收 UDP 端口
+  feedback_port: 55153       # STM32 反馈发送源 UDP 端口（用于校验反馈来源）
+  tx_interval: 0.02          # 固定下发周期（单位：秒，默认 50 Hz，与新固件队列节奏匹配）
   cmd_vel_topic: /cmd_vel    # 底盘速度订阅话题（自主导航与手动遥控互斥，保持唯一发布者）
   actuator_topic: /actuator_cmd # 通用执行器/舵机薄通道话题（std_msgs/Int32MultiArray，每 5 整数一槽）
-  action_repeat_frames: 30   # 单次执行器指令连续重发帧数（对抗无 ACK UDP 丢包，须 >= 1）
+  wheel_odom_topic: /wheel_odom # 双舵轮正运动学轮速里程计话题（nav_msgs/Odometry，供 EKF 融合与录包）
+  state_topic: /chassis/state # 主板反馈状态与光电 IO 快照话题（std_msgs/String JSON）
+  action_repeat_frames: 2    # 离散执行器指令连续重发帧数（防打满 16 槽 MCU 动作队列，须 >= 1）
+  feedback_timeout: 0.5      # 主板 0x81 反馈过期判定超时（单位：秒）
+  ak60_probe_interval: 1.0   # 任一舵轮 AK60 离线时自动下发 CMD 18 探测间隔（单位：秒）
   flags: 0                   # STM32 帧头 flags 字段（0~255）
   ctrl_mode: 0               # STM32 帧头 ctrl_mode 字段（0~255）
-  log_interval: 1.0          # UDP 发送错误节流日志输出间隔（单位：秒）
+  log_interval: 1.0          # UDP 发送/通信告警节流日志输出间隔（单位：秒）
+  swerve:
+    fr_ak60_id: 3            # 前右 (FR) 航向 AK60 CAN2 ID（1~8）
+    fr_m0601_id: 3           # 前右 (FR) 驱动 M0601C USART3 ID（1~8）
+    bl_ak60_id: 2            # 后左 (BL) 航向 AK60 CAN2 ID（1~8）
+    bl_m0601_id: 2           # 后左 (BL) 驱动 M0601C USART3 ID（1~8）
+    fr_zero_raw: 33196       # 前右 AK60 实车朝前原始刻度（双轮无拖拽 0.95 m 直线一致性标定最优零位，勿发 CMD 17 覆盖）
+    fr_min_raw: 25528        # 前右 AK60 软限位下界（保留物理行程 200 刻度安全余量）
+    fr_max_raw: 40573        # 前右 AK60 软限位上界（保留物理行程 200 刻度安全余量）
+    bl_zero_raw: 34000       # 后左 AK60 实车朝前原始刻度（双轮无拖拽 0.95 m 直线一致性标定最优零位，勿发 CMD 17 覆盖）
+    bl_min_raw: 26522        # 后左 AK60 软限位下界（保留物理行程 200 刻度安全余量）
+    bl_max_raw: 41547        # 后左 AK60 软限位上界（保留物理行程 200 刻度安全余量）
+    drive_direction: 1       # M0601C 驱动极性（1 或 -1）；当前测试车实测零位对应极性为 1
+    wheel_diameter: 0.0791   # 驱动轮有效直径（单位：米，经双轮四向无拖拽外部真值位移比例校准）
+    wheelbase_x: 0.3365      # 前后舵轮 X 方向有效轴距（单位：米，经正反转 360° 校准）
+    track_y: 0.2448          # 左右舵轮 Y 方向有效轮距（单位：米，经正反转 360° 校准）
+    max_wheel_speed: 200.0   # 驱动轮额定最大转速（单位：转/分，与 M0601C 线协议一致）
+    speed_limit_ratio: 0.8   # 速度限幅系数（实际允许上限 = max_wheel_speed * speed_limit_ratio）
+    ak60_counts: 16384.0     # AK60 航向每圈编码器刻度数
+    heading_tolerance: 0.21  # 允许输出驱动轮速的最大航向角误差（单位：弧度，约 12°；门限内按余弦缩放，超限锁零）
+    kp: 150                  # AK60 MIT 位置控制刚度增益（配合单周期限步，兼顾抑制垂头与零过冲）
+    kd: 600                  # AK60 MIT 位置控制阻尼增益
+    homing_mode: calibrated_align # 回正模式：calibrated_align（绝对编码器柔顺回正，不发 CMD 17，兼容 5B 精简反馈）| stall_current（仅限 8B 完整反馈）
+    require_homing: true     # 固件已关闭板端上电回正，须等待主机柔顺回正至最优直行零位后方可驱动
+    auto_home_on_start: true # 4 舵轮上线后自动执行主机柔顺回正至实测最优直行朝向（全程限步不碰限位）
+    homing_current_threshold: 2300 # 仅 stall_current 模式生效：AK60 碰限位堵转电流原始阈值（0~4095）
+    homing_stall_hits: 3     # 仅 stall_current 模式生效：连续命中堵转阈值的反馈采样次数
+    homing_timeout: 14.0     # 航向回正/找零总超时上限（单位：秒，对齐固件 14s 保护）
 
 lidar:
   type: RSBP                 # 唯一雷达型号：速腾 RSBP 32 线（穹顶朝上）
@@ -52,7 +84,8 @@ lidar:
 
 localization:
   mode: nav                                # 默认定位模式：nav（按场地 start_pose 发 map->odom）或 mapping（建图模式）
-  odom_topic: /odom                        # 规范里程计输出话题（重映射自 fast_LIMO /fast_limo/state）
+  odom_topic: /odom                        # 规范融合里程计输出话题（由 EKF 融合 FAST-LIMO 位姿与 /wheel_odom 速度发布）
+  lio_odom_topic: /localization/lio_odom   # 经坐标系与协方差规整后的 FAST-LIMO 里程计话题（供 EKF 消费）
   registered_cloud_topic: /localization/cloud  # 规范配准点云输出话题（重映射自 /fast_limo/pointcloud）
 
 vision:

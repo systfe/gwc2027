@@ -11,7 +11,7 @@ fast_limo:
     frames:
       world: odom
       body: base_link
-      tf_pub: true
+      tf_pub: false
 
     num_threads: 4
     sensor_type: 2

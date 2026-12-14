@@ -17,8 +17,8 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from driver_control.chassis_protocol import (
-    ACTION_ID_TABLE,
     ZERO_VELOCITY,
+    decode_command_frame,
     encode_command_frame,
     parse_actuator_array,
 )
@@ -206,8 +206,10 @@ def test_motor_control_emits_valid_stm32_wire_slots():
     for call_slots in bridge.actuator_calls:
         flat = [v for slot in call_slots for v in slot]
         parsed = parse_actuator_array(flat)
-        frame = encode_command_frame(1, 0.1, ZERO_VELOCITY, slots=parsed, action_id=ACTION_ID_TABLE)
-        assert len(frame) == 106
+        frame = encode_command_frame(1, 0.1, ZERO_VELOCITY, slots=parsed)
+        decoded = decode_command_frame(frame)
+        assert len(frame) == 114
+        assert decoded.slots == parsed
 
     with pytest.raises(ValueError):
         motor.cen(4)

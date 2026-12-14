@@ -12,10 +12,10 @@ fast_limo:
         imu: /imu
 
     frames:
-      # 严格遵守 REP-105：LIO 仅负责 odom -> base_link，map -> odom 由外层显式发布
+      # 严格遵守 REP-105：odom -> base_link 由 ekf_filter_node 融合 LIO 与 /wheel_odom 后唯一发布
       world: odom
       body: base_link
-      tf_pub: true
+      tf_pub: false
 
     num_threads: 4
 

@@ -14,3 +14,4 @@
 - **QoS 兼容且无额外开销**：`stm32_imu_node` 以浅队列 `RELIABLE + VOLATILE` 发布 `/imu`（与 `rslidar_sdk` 一致），单机 CycloneDDS 下无丢包重传阻塞，同时兼容 `fast_LIMO`（`RELIABLE` 订阅）与 RViz 等 `BEST_EFFORT` 订阅者。
 - **上游细节记录**：`fast_LIMO` `ros2-v2.1.0` 发布的 TF 严格遵循配置的 `odom -> base_link`，但内部 `fromLimoToROS()` 将里程计消息 `header.frame_id` 硬编码为 `"map"`；下游 Nav2 依据 TF 树 `map -> odom -> base_link` 与里程计速度工作，不受影响。
 - **实车升级门禁**：实车到位后须量化实测静止 10 分钟漂移、绕场闭环误差与快转抗发散三项指标；若长时漂移超出比赛容差（或赛制改为任意点发车），再按需引入真实先验重定位替换 `map_to_odom_broadcaster` 节点即可，对 LIO 与上层零侵入。
+- **后续修订（见 `ADR-0007`）**：STM32 v2 固件新增 200 Hz M0601C/AK60 反馈回传后，已启用 `lio_odom_bridge` + `robot_localization` `ekf_node` 融合 `fast_LIMO` 位姿与 `/wheel_odom` 速度；`fast_LIMO` 关闭自身 TF 发布（`frames.tf_pub: false`），`/odom` 与 `odom -> base_link` 移交 `ekf_filter_node` 唯一发布。
